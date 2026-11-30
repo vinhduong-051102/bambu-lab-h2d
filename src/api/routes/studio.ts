@@ -21,7 +21,8 @@ import {
 import { AiSessionStore, appliedSchema, feedbackSchema, keepDefects, PRINT_ISSUE_LABELS, PRINT_OUTCOME_LABELS } from '../../domain/studio/aiSessions';
 import { PrintJournal } from '../../domain/prints/PrintJournal';
 import { describeLessons } from '../../domain/prints/printLessons';
-import { readReviews } from '../../domain/timelapse/TimelapseReviewer';
+import { claudeTokens, readReviews } from '../../domain/timelapse/TimelapseReviewer';
+import { defaultPlan, planIdsForPlan } from '../../domain/ai/aiPlan';
 import { listStudioImports, removedDir, removeStudioImport, safeFileName, saveStudioImport, STUDIO_FILE_RE, type StudioImport } from '../../domain/studio/studioImports';
 import { handler, json, readJsonBody } from '../http';
 import { partsSection } from './parts';
@@ -274,7 +275,15 @@ export const aiOptimizePrompt = handler(async ({ request, printerService }) => {
     await partsSection(parsed),
     await lessonsSection(parsed)
   );
-  return json({ success: true, system: prompts.system + PROGRESS_NOTES_PROMPT, user: prompts.user, schema: PROPOSAL_JSON_SCHEMA });
+  return json({
+    success: true,
+    system: prompts.system + PROGRESS_NOTES_PROMPT,
+    user: prompts.user,
+    schema: PROPOSAL_JSON_SCHEMA,
+    // The plans to ask on, in turn: the one picked on the dashboard for every task, or all of them (aiPlan.ts).
+    // Ids only: on-click reads the tokens from the tokens file it mounts.
+    plan_ids: planIdsForPlan(await defaultPlan(), claudeTokens()),
+  });
 });
 
 // POST /api/studio/ai-optimize/check - {request, proposal}: the same checks as ai-optimize, on a proposal made elsewhere

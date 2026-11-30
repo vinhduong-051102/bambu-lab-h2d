@@ -7,8 +7,9 @@
 #  "notes": [the "• " analysis lines Claude writes before its answer, the last one possibly unfinished]}
 #
 # With a Claude plan fetched from the KeyVault on the dashboard (/run/claude/tokens.json, one per KeyVault key), Claude
-# is asked here with `claude -p` on the plans in turn: the gateway builds the prompt (POST $STUDIO_AI_URL/prompt) and
-# checks the answer (POST $STUDIO_AI_URL/check). Without one, the gateway does all three with its ANTHROPIC_API_KEY
+# is asked here with `claude -p` on the plans the gateway names: the gateway builds the prompt (POST
+# $STUDIO_AI_URL/prompt), saying which plans to use (the one picked on the dashboard, or all in turn), and checks the
+# answer (POST $STUDIO_AI_URL/check). Without one, the gateway does all three with its ANTHROPIC_API_KEY
 # (POST $STUDIO_AI_URL).
 
 request="$1"
@@ -23,7 +24,7 @@ for var in STUDIO_AI_URL STUDIO_AI_TOKEN STUDIO_AI_MODEL DISABLE_AUTOUPDATER; do
   fi
 done
 # The Claude plans fetched from the KeyVault (mounted from data/secrets/claude), one token a line in the KeyVault's
-# order: the first is asked, the next ones when a plan is out of usage
+# order: the first is asked, the next ones when a plan is out of usage. Narrowed below to the plans the gateway names.
 tokens_file="${CLAUDE_TOKENS_FILE:-/run/claude/tokens.json}"
 tokens=""
 if [ -r "$tokens_file" ] && command -v jq >/dev/null 2>&1; then
@@ -97,6 +98,16 @@ if [ "$(jq -r '.success' "$work/prompt.json" 2>/dev/null)" != "true" ]; then
   exit 0
 fi
 jq -r '.user' "$work/prompt.json" > "$work/user.txt"
+
+# The plans the gateway names (plan_ids), in its order: only the one picked on the dashboard, or all of them with the
+# ones out of usage last. A gateway that names none keeps the KeyVault's order.
+if jq -e '.plan_ids | type == "array"' "$work/prompt.json" >/dev/null 2>&1; then
+  tokens=$(jq -r --slurpfile prompt "$work/prompt.json"     '. as $file | $prompt[0].plan_ids[] as $id | $file.plans[]? | select(.id == $id) | .token // empty'     "$tokens_file" 2>/dev/null | awk 'NF && !seen[$0]++')
+  [ -n "$tokens" ] || fail "Gói Claude chọn trên gateway không có trong token của Studio: lấy lại token từ KeyVault (Hệ thống → KeyVault)."
+  CLAUDE_CODE_OAUTH_TOKEN=$(printf '%s
+' "$tokens" | head -n 1)
+  export CLAUDE_CODE_OAUTH_TOKEN
+fi
 
 # No tools and no settings files: Claude only reads the plate and answers in the schema's JSON. Room for a
 # long answer: asked to change every setting, it lists several hundred. Streamed, so the progress shows

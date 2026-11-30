@@ -107,7 +107,7 @@ Setup: Claude Code (`claude`) installed on the gateway's machine and a Claude pl
 
 To turn it on, either use the Claude plans (Pro/Max subscriptions) fetched from the KeyVault or give the gateway an API key.
 
-**With Claude plans, no API key.** Studio's container asks Claude itself with `claude -p` (Claude Code, installed in the image), billed to the plans' usage limits: the first plan, the next one whenever a plan is out of usage. The gateway still builds the prompt and checks the answer. Each Claude token on the KeyVault is a plan, fetched on Hệ thống → KeyVault with a code from Google Authenticator ([keyvault.md](keyvault.md)); the container reads them from `data/secrets/claude`, mounted at `/run/claude`, before each run, so it needs recreating once for the mount:
+**With Claude plans, no API key.** Studio's container asks Claude itself with `claude -p` (Claude Code, installed in the image), billed to the plans' usage limits: the plan picked for every task on Hệ thống → Gói Claude, or with **Tự động** the plans in turn, the next one whenever a plan is out of usage (the gateway names them in its `/prompt` answer). The gateway still builds the prompt and checks the answer. Each Claude token on the KeyVault is a plan, fetched on Hệ thống → KeyVault with a code from Google Authenticator ([keyvault.md](keyvault.md)); the container reads them from `data/secrets/claude`, mounted at `/run/claude`, before each run, so it needs recreating once for the mount:
 
 ```bash
 docker compose -f docker-compose.studio.yml up -d

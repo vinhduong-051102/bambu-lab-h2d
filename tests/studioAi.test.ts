@@ -17,6 +17,7 @@ import {
   type StudioRequest,
 } from '../src/domain/studio/aiOptimize';
 import { createTestApp, type TestApp } from './helpers/testApp';
+import { setDefaultPlan } from '../src/domain/ai/aiPlan';
 
 const studioRequest: StudioRequest = {
   version: 1,
@@ -520,6 +521,18 @@ describe('POST /api/studio/ai-optimize', () => {
     expect(body.system).toContain('mỗi ý một dòng bắt đầu bằng "• "');
     expect(body.user).toContain('Máy in thực tế:');
     expect(body.schema.properties.changes.items.properties.target.enum).toEqual(['process', 'filament']);
+  });
+
+  it('names the plans claude -p runs on: all in turn, or only the one picked on the dashboard', async () => {
+    const planIds = async () =>
+      (await app.inject({ method: 'POST', url: '/api/studio/ai-optimize/prompt', payload: studioRequest })).json().plan_ids;
+    try {
+      expect(await planIds()).toEqual(['k1', 'k2']);
+      await setDefaultPlan('k2');
+      expect(await planIds()).toEqual(['k2']);
+    } finally {
+      await setDefaultPlan('auto');
+    }
   });
 
   it('checks a proposal made by claude -p', async () => {

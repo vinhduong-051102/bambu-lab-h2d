@@ -46,6 +46,17 @@ export function tokensForPlan(plan: AiPlan, ordered: string[]): string[] {
   return token ? [token] : ordered;
 }
 
+/**
+ * The same choice as plan ids, for callers that hold the tokens themselves (Studio's "AI tối ưu" reads them from
+ * the mounted tokens file): one id per token, in the order tokensForPlan gives
+ */
+export function planIdsForPlan(plan: AiPlan, ordered: string[]): string[] {
+  const plans = claudePlans();
+  return tokensForPlan(plan, ordered)
+    .map((token) => plans.find((p) => p.token.trim() === token)?.id)
+    .filter((id): id is string => !!id);
+}
+
 let fileOverride: string | null = null;
 /** Tests keep their own setting; null restores AI_PLAN_FILE */
 export function setPlanFile(file: string | null): void {

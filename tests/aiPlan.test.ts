@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getAiPlan, putAiPlan } from '../src/api/routes/ai';
-import { availablePlans, defaultPlan, planName, planProblem, setPlanFile, tokensForPlan } from '../src/domain/ai/aiPlan';
+import { availablePlans, defaultPlan, planIdsForPlan, planName, planProblem, setPlanFile, tokensForPlan } from '../src/domain/ai/aiPlan';
 import { activePlan, planOptions } from '../src/ui/aiLimits.js';
 import { setRuntime } from '../src/runtime/runtime';
 import { DEFAULT_PLANS, setPlans } from './helpers/plans';
@@ -35,6 +35,13 @@ describe('picking the Claude plan tasks run on', () => {
       plan: 'k3',
       plans: [{ plan: 'auto', configured: true }, { plan: 'k1', label: 'Chỉ cla_one' }, { plan: 'k2', label: 'Chỉ cla_two' }, { plan: 'k3', label: 'Chỉ cla_three' }],
     });
+  });
+
+  it('names the same plans by id, for Studio, which holds the tokens itself', () => {
+    expect(planIdsForPlan('auto', ['sk-ant-test-two', 'sk-ant-test-one', 'sk-ant-test-three'])).toEqual(['k2', 'k1', 'k3']);
+    expect(planIdsForPlan('k3', ['sk-ant-test-one'])).toEqual(['k3']);
+    // A plan the KeyVault took back falls back to auto, as its tokens do
+    expect(planIdsForPlan('gone', ['sk-ant-test-one', 'sk-ant-test-two'])).toEqual(['k1', 'k2']);
   });
 
   it('refuses a plan the KeyVault took back, and says when there is none at all', async () => {
