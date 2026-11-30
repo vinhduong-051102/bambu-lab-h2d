@@ -196,8 +196,6 @@ export interface PastPrint {
   video_review?: string;
   /** That review's advice, in full: the user chose it for later prints, so the prompt asks for each to be followed */
   review_suggestions?: string[];
-  /** When a session that followed that advice was applied: the current settings hold it already, and it is only history */
-  review_followed_at?: string;
 }
 
 /**
@@ -873,7 +871,8 @@ Bạn nhận mô tả plate đang mở: preset máy, preset quá trình in, fila
 - Tốc độ: giá trị hiện tại và giá trị đề xuất là của đầu phun đầu tiên; các biến thể khác (như High Flow) đổi theo cùng tỉ lệ. Chỉ đổi khi mục tiêu là tốc độ hoặc bề mặt đẹp, và giữ trong mức vật liệu chịu được (TPU, vật liệu mềm phải in chậm).
 - Khe hở Z support lớn hơn thì dễ gỡ nhưng mặt dưới xấu hơn. Bù kích thước XY chỉ dùng cho chi tiết lắp ghép, giá trị nhỏ (vài phần trăm mm).
 - Thông tin hình học là ước lượng từ lưới tam giác, không phải kết quả slice.
-- Nếu có kết quả in thực tế của các plate tương tự trên chính máy này, coi đó là bằng chứng mạnh hơn quy tắc chung: giữ những thay đổi đã cho bản in tốt, không lặp lại thay đổi đi kèm lỗi, và sửa đúng lỗi người dùng đã báo. Một lần in có thể hỏng vì lý do ngoài setting (bàn bẩn, filament ẩm), nên chỉ kết luận chắc khi lỗi lặp lại. Khi một thay đổi dựa vào lịch sử in, nói rõ trong lý do.
+- Phần "Setting đã in tốt trên máy này" là các giá trị mà bản in thành công gần đây cùng preset, vật liệu và đầu phun đã dùng, khác với giá trị hiện tại. Coi đó là điểm xuất phát: đưa các tham số đó về giá trị đã in tốt, trừ khi hình học, mục tiêu hay yêu cầu của plate này cần khác (khi đó nói rõ vì sao). Không chỉnh lại các giá trị đó theo cảm tính (ví dụ quạt 15% lần này, 25% lần sau): chỉ đổi khi có lý do cụ thể. Giá trị cũng dùng ở bản in có lỗi thì cân nhắc theo lỗi đó. Lý do nêu "đã in tốt ở <tên bản in>".
+- Phần "Model này đã in trước đây" là các lần in chính model này (cùng tên và kích thước), là bằng chứng mạnh nhất: lần trước tốt thì giữ setting của lần đó; có lỗi thì sửa đúng lỗi đó và không lặp lại setting đi kèm lỗi. Kết quả do người dùng báo đáng tin nhất; nhận xét timelapse là Claude đoán qua camera ở xa; "máy báo in xong" chỉ cho biết in hết, không nói gì về chất lượng; máy báo dừng giữa chừng có thể là người dùng huỷ. Một lần in có thể hỏng vì lý do ngoài setting (bàn bẩn, filament ẩm), nên chỉ kết luận chắc khi lỗi lặp lại. Khi một thay đổi dựa vào lịch sử in, nói rõ trong lý do.
 - Nếu có phần "Thành phần của plate này": mỗi thành phần đi kèm các lần in phần giống nó trên máy này, kết quả và setting lúc in. Với thành phần đã in tốt, giữ hoặc đưa setting liên quan về như lần in tốt; với thành phần từng lỗi, tránh setting của lần lỗi và sửa đúng lỗi đó. Giống càng cao (%) càng đáng tin. Khi một thay đổi dựa vào thành phần, lý do nêu id thành phần và bản in tham chiếu (ví dụ "F3 giống vành mâm của Plate07 in tốt với 3 vòng tường").
 - Nhận xét timelapse mà người dùng đã chọn dùng cho lần in sau là yêu cầu của người dùng: áp dụng các đề xuất của nó như yêu cầu rõ ở trên, không coi là một bằng chứng để cân với các bản in thành công. Đề xuất "tăng"/"giảm" là một bước vừa phải so với setting của bản in đó, không phải lần hỏi nào cũng tăng/giảm thêm: nếu giá trị hiện tại đã đổi theo hướng đó so với lúc in thì coi như đã làm.
 - object_changes: setting riêng cho một vật thể (object là số # của vật thể trong "Vật thể trên plate"), chồng lên preset quá trình in. Chỉ dùng các key trong phần "Tham số đặt riêng cho từng vật thể". Dùng khi chỉ một vài vật thể cần (brim cho chi tiết nhỏ, cao hoặc dài mảnh dễ bong; support cho vật có phần nhô; thêm vòng tường cho chi tiết chịu lực), thay vì đổi cho cả plate. Không đặt riêng cho vật thể giá trị đã bằng giá trị hiện tại của nó (giá trị đặt riêng nếu có, không thì của preset).
@@ -1033,12 +1032,12 @@ function describeFollowUp(followUp: FollowUp): string[] {
   ];
 }
 
-/** Earlier prints of similar plates on this printer, and what the user reported */
+/** Earlier prints whose timelapse review the user chose to follow, with what was applied and how they came out */
 function describePastPrints(pastPrints: PastPrint[]): string[] {
   const label = (c: PastPrint['changes'][number]) => c.label ?? (AI_SETTINGS as Record<string, SettingSpec>)[c.key]?.label;
   return [
     '',
-    'Kết quả in thực tế của các plate tương tự trên máy này (đã áp dụng đề xuất rồi in), mới nhất trước khi giống nhau như nhau:',
+    'Bản in có nhận xét timelapse người dùng chọn dùng cho lần in sau (đã áp dụng đề xuất rồi in), mới nhất trước:',
     ...pastPrints.flatMap((p, i) => [
       `${i + 1}. ${p.created_at.slice(0, 10)}, mục tiêu ${p.goal}, preset ${p.process_preset}, filament ${p.filaments.join('; ') || 'không rõ'}`,
       `   Vật thể: ${p.objects.join('; ')}`,
@@ -1052,11 +1051,6 @@ function describePastPrints(pastPrints: PastPrint[]): string[] {
       ...(p.note ? [`   Ghi chú của người dùng: ${JSON.stringify(p.note)}`] : []),
       ...(p.video_review
         ? [`   Claude xem timelapse (chỉ qua camera ở xa, có thể nhầm; người dùng báo khác thì tin người dùng): ${JSON.stringify(p.video_review)}`]
-        : []),
-      ...(p.review_followed_at
-        ? [
-            `   Các đề xuất của nhận xét timelapse này đã được áp dụng ngày ${p.review_followed_at.slice(0, 10)}: giá trị hiện tại đã gồm chúng. Không tăng hay giảm thêm theo nhận xét này; chỉ đổi tiếp khi một bản in mới cho thấy còn lỗi.`,
-          ]
         : []),
     ]),
     ...describeChosenReviews(pastPrints),
@@ -1081,13 +1075,17 @@ function describeChosenReviews(pastPrints: PastPrint[]): string[] {
   ];
 }
 
-/** `parts` is the section on the plate's parts and alike parts printed before (modelParts.describeParts) */
+/**
+ * `parts` is the section on the plate's parts and alike parts printed before (modelParts.describeParts); `lessons`
+ * the sections on the settings that printed well and the earlier prints of these models (printLessons.describeLessons)
+ */
 export function buildUserPrompt(
   request: StudioRequest,
   printerState: PrinterState | null,
   followUp: FollowUp | null = null,
   pastPrints: PastPrint[] = [],
-  parts: string[] = []
+  parts: string[] = [],
+  lessons: string[] = []
 ): string {
   const plate = targetPlate(request);
   const working = workingObjects(request);
@@ -1146,6 +1144,7 @@ export function buildUserPrompt(
     ...describeObjectSettings(request),
     ...describeOwnSettings(request, working),
     ...parts,
+    ...lessons,
     ...(pastPrints.length ? describePastPrints(pastPrints) : []),
     ...(followUp ? describeFollowUp(followUp) : []),
   ].join('\n');
@@ -1196,9 +1195,10 @@ export function buildPrompts(
   printerState: PrinterState | null,
   followUp: FollowUp | null = null,
   pastPrints: PastPrint[] = [],
-  parts: string[] = []
+  parts: string[] = [],
+  lessons: string[] = []
 ): { system: string; user: string } {
-  return { system: SYSTEM_PROMPT, user: buildUserPrompt(request, printerState, followUp, pastPrints, parts) };
+  return { system: SYSTEM_PROMPT, user: buildUserPrompt(request, printerState, followUp, pastPrints, parts, lessons) };
 }
 
 export async function optimizeSettings(
@@ -1207,9 +1207,10 @@ export async function optimizeSettings(
   source: ProposalSource,
   followUp: FollowUp | null = null,
   pastPrints: PastPrint[] = [],
-  parts: string[] = []
+  parts: string[] = [],
+  lessons: string[] = []
 ): Promise<AiOptimizeResult> {
-  const { system, user } = buildPrompts(request, printerState, followUp, pastPrints, parts);
+  const { system, user } = buildPrompts(request, printerState, followUp, pastPrints, parts, lessons);
   const proposal = await source(system, user);
   return checkProposal(proposal, request);
 }

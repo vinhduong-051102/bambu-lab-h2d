@@ -86,6 +86,12 @@ const envSchema = z.object({
   TIMELAPSE_CACHE_DIR: z.preprocess((val) => (typeof val === 'string' && val.trim() === '' ? undefined : val), z.string().default('./data/timelapse')),
   // The Claude model that reviews timelapses ("AI nhận xét"), through `claude -p` on the Claude plans from the KeyVault
   TIMELAPSE_AI_MODEL: z.preprocess((val) => (typeof val === 'string' && val.trim() === '' ? undefined : val), z.string().default('claude-opus-5-5')),
+  // Claude reviews a print's timelapse on its own once the print ends (one `claude -p` run per print with a video);
+  // "false" leaves reviews to "AI nhận xét"
+  TIMELAPSE_AUTO_REVIEW: z
+    .string()
+    .optional()
+    .transform((val) => val === undefined || val === '' || val.toLowerCase() === 'true' || val === '1'),
   // The Claude model that analyses why a background task failed when "Thử lại" is pressed on a failure no rule knows
   RETRY_AI_MODEL: z.preprocess((val) => (typeof val === 'string' && val.trim() === '' ? undefined : val), z.string().default('claude-sonnet-5-5')),
   // A failure a rule (written or learned) mends is run again on its own, without Claude, up to this many times in a

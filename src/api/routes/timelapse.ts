@@ -4,7 +4,7 @@ import path from 'path';
 import { z } from 'zod';
 import { env } from '../../config/env';
 import { printerStorage } from '../../bambu/printerStorage';
-import { isPrintId, PrintJournal } from '../../domain/prints/PrintJournal';
+import { isPrintId, PrintJournal, type PrintRecord } from '../../domain/prints/PrintJournal';
 import { AiSessionStore, PRINT_ISSUE_LABELS, PRINT_OUTCOME_LABELS } from '../../domain/studio/aiSessions';
 import { isVideoName, matchPrint, TimelapseLibrary } from '../../domain/timelapse/TimelapseLibrary';
 import { ClaudeCodeVision, FfmpegFrames, TimelapseReviewer, type TimelapseReview } from '../../domain/timelapse/TimelapseReviewer';
@@ -203,26 +203,50 @@ export const startTimelapseReview = handler<{ name: string }>(async ({ request, 
   if (body.data.print_id && !print) {
     return json({ success: false, error: 'PRINT_NOT_FOUND', message: 'Không tìm thấy bản in này.' }, 404);
   }
-  // Listed on the dashboard's task panel, where a failed review can be asked again
-  await startTask(
-    `timelapse-review:${video.name}`,
+  await queueReview(video.name, print);
+  return json({ success: true, ...reviewInfo(), ...(await reviews().state(video.name)) }, 202);
+});
+
+/** Starts Claude's review of a video, listed on the dashboard's task panel, where a failed review can be asked again */
+function queueReview(video: string, print: PrintRecord | null): Promise<unknown> {
+  return startTask(
+    `timelapse-review:${video}`,
     async () => {
       await reviews().start(
-        video.name,
+        video,
         async () => {
-          const file = await timelapses().video(video.name);
+          const file = await timelapses().video(video);
           if (!file) throw new Error('Máy in không còn video này.');
           return file;
         },
         print
       );
-      const state = await reviews().state(video.name);
+      const state = await reviews().state(video);
       if (state.status === 'failed') throw new Error(state.error);
     },
-    { info: { kind: 'timelapse-review', label: print?.job_name ?? video.name, page: 'prints' }, doctor: REVIEW_DOCTOR }
+    { info: { kind: 'timelapse-review', label: print?.job_name ?? video, page: 'prints' }, doctor: REVIEW_DOCTOR }
   );
-  return json({ success: true, ...reviewInfo(), ...(await reviews().state(video.name)) }, 202);
-});
+}
+
+/** How long after a print ends its timelapse is looked for: the printer writes the video once the print is over */
+const AUTO_REVIEW_WAITS_MS = [2, 5, 10].map((min) => min * 60_000);
+
+/**
+ * TIMELAPSE_AUTO_REVIEW: once a print ends, has Claude review its timelapse (when Studio's send dialog recorded one),
+ * so "AI tối ưu" learns how it came out even when nobody reports. Only a review: it is not chosen for later prints.
+ */
+export async function reviewAfterPrint(printId: string, waitsMs = AUTO_REVIEW_WAITS_MS): Promise<void> {
+  for (const wait of waitsMs) {
+    await new Promise((resolve) => setTimeout(resolve, wait));
+    const [videos, prints] = await Promise.all([timelapses().list(true), journal().list(500)]);
+    const video = videos.find((v) => matchPrint(v, prints, videos)?.id === printId);
+    if (!video) continue;
+    if ((await reviews().state(video.name)).status === 'none') {
+      await queueReview(video.name, prints.find((p) => p.id === printId) ?? null);
+    }
+    return;
+  }
+}
 
 const noReview = () => json({ success: false, error: 'REVIEW_NOT_FOUND', message: 'Video này chưa có nhận xét của AI.' }, 404);
 

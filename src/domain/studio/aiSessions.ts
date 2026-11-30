@@ -297,25 +297,20 @@ export class AiSessionStore {
   }
 
   /**
-   * Earlier prints of plates like `request`, for the prompt: only sessions the user applied and then
-   * reported on (or whose timelapse review the user chose to use), so the changes are known to have been printed.
-   * Prints with a chosen review not yet followed first (the user asked for its advice to be followed), then
-   * the most similar, newest on a tie.
+   * The applied prints whose timelapse review the user chose "Dùng cho lần in sau" for and no applied session has
+   * followed yet, newest first, for the prompt to follow their advice. Only of a material in common and the same
+   * nozzles: advice for PETG is no lesson for PLA. What earlier prints teach otherwise comes from the print history
+   * (prints/printLessons.ts).
    */
   async pastPrints(request: StudioRequest, limit = PAST_PRINT_LIMIT): Promise<PastPrint[]> {
     return (await this.pastSessions(request, limit)).map(toPastPrint);
   }
 
   private async pastSessions(request: StudioRequest, limit = PAST_PRINT_LIMIT): Promise<AiSession[]> {
-    const plate = plateOf(request);
+    const plate = materialsOf(request.filaments);
     return (await this.newest(PAST_PRINT_SCAN))
-      .filter((s) => s.applied && (s.feedback || s.video_review))
-      .map((s) => ({ session: s, score: similarity(plate, plateOf(s), request, s) }))
-      .filter((c): c is { session: AiSession; score: number } => c.score !== null)
-      // Stable sort over the newest-first list keeps newer sessions first on a tie
-      .sort((a, b) => Number(hasOpenReview(b.session)) - Number(hasOpenReview(a.session)) || b.score - a.score)
-      .slice(0, limit)
-      .map(({ session }) => session);
+      .filter((s) => s.applied && hasOpenReview(s) && relevant(plate, s, request))
+      .slice(0, limit);
   }
 
   /** Also marks the chosen reviews this session followed as followed, the first time it is applied */
@@ -358,53 +353,24 @@ const PAST_PRINT_LIMIT = 5;
 const NOTE_LIMIT = 300;
 const VIDEO_REVIEW_LIMIT = 600;
 
-interface PlateShape {
-  materials: Set<string>;
-  /** Tallest object, mm */
-  height: number;
-  /** Share of the surface that overhangs, or null when the areas are unknown */
-  overhang: number | null;
-}
-
 /** A chosen review whose advice no applied session has followed yet */
 const hasOpenReview = (s: AiSession) => !!s.video_review?.suggestions.some((t) => t.trim()) && !s.review_followed;
 
-type PlateSource ={ filaments: StudioRequest['filaments']; objects: AiSession['objects'] };
-
-function plateOf({ filaments, objects }: PlateSource): PlateShape {
-  const surface = objects.reduce((sum, o) => sum + (o.surface_area_mm2 ?? NaN), 0);
-  const overhang = objects.reduce((sum, o) => sum + (o.overhang_area_mm2 ?? NaN), 0);
-  return {
-    // A filament without a type is matched by its preset name
-    materials: new Set(filaments.map((f) => (f.type ?? f.preset).trim().toUpperCase())),
-    height: Math.max(0, ...objects.map((o) => o.size_mm[2])),
-    overhang: surface > 0 && Number.isFinite(overhang) ? overhang / surface : null,
-  };
+/**
+ * The materials a plate prints with: only the filaments it uses (the AMS's other spools say nothing about it); a
+ * filament without a type is matched by its preset name
+ */
+function materialsOf(filaments: StudioRequest['filaments']): Set<string> {
+  return new Set(filaments.filter((f) => f.used !== false).map((f) => (f.type ?? f.preset).trim().toUpperCase()));
 }
 
 const sameNumbers = (a: number[], b: number[]) => a.length === b.length && a.every((n, i) => n === b[i]);
 
-/**
- * How alike two plates are, or null when the earlier print says nothing about this one: no material in
- * common, or a different nozzle. What went right or wrong with PLA is no lesson for PETG.
- */
-function similarity(plate: PlateShape, past: PlateShape, request: StudioRequest, session: AiSession): number | null {
-  if (plate.materials.size > 0 && ![...plate.materials].some((m) => past.materials.has(m))) return null;
-  if (session.nozzle_diameters && !sameNumbers(session.nozzle_diameters, request.nozzle_diameters)) return null;
-
-  let score = 0;
-  if (plate.materials.size === past.materials.size && [...plate.materials].every((m) => past.materials.has(m))) score += 1;
-  if (session.process_preset === request.process_preset) score += 3;
-  if (session.goal === request.goal) score += 2;
-  if (plate.height > 0 && past.height > 0) {
-    const ratio = Math.max(plate.height, past.height) / Math.min(plate.height, past.height);
-    score += ratio <= 1.5 ? 2 : ratio <= 3 ? 1 : 0;
-  }
-  if (plate.overhang !== null && past.overhang !== null) {
-    const diff = Math.abs(plate.overhang - past.overhang);
-    score += diff <= 0.05 ? 2 : diff <= 0.15 ? 1 : 0;
-  }
-  return score;
+/** Whether an earlier print says anything about this plate: a material in common, and the same nozzles */
+function relevant(plate: Set<string>, session: AiSession, request: StudioRequest): boolean {
+  const past = materialsOf(session.filaments);
+  if (plate.size > 0 && ![...plate].some((m) => past.has(m))) return false;
+  return !session.nozzle_diameters || sameNumbers(session.nozzle_diameters, request.nozzle_diameters);
 }
 
 /** The video review as one line of the prompt: what the model saw, and what it would change */
@@ -445,9 +411,7 @@ function toPastPrint(s: AiSession): PastPrint {
     ...(s.video_review
       ? {
           video_review: videoReviewLine(s.video_review),
-          ...(s.review_followed
-            ? { review_followed_at: s.review_followed.at }
-            : { review_suggestions: s.video_review.suggestions.map((t) => t.trim()).filter(Boolean) }),
+          review_suggestions: s.video_review.suggestions.map((t) => t.trim()).filter(Boolean),
         }
       : {}),
   };

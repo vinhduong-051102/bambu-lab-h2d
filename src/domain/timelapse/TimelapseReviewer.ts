@@ -298,6 +298,28 @@ export class ClaudeCodeVision implements VisionModel {
   }
 }
 
+/** Every finished review kept in `dir`, chosen for later prints or not */
+export async function readReviews(dir: string): Promise<TimelapseReview[]> {
+  let names: string[];
+  try {
+    names = await fs.readdir(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
+  }
+  const reviews = await Promise.all(
+    names
+      .filter((n) => n.endsWith('.json'))
+      .map((n) =>
+        fs
+          .readFile(path.join(dir, n), 'utf8')
+          .then((text) => JSON.parse(text) as TimelapseReview)
+          .catch(() => null)
+      )
+  );
+  return reviews.filter((r): r is TimelapseReview => r !== null);
+}
+
 /**
  * Runs reviews one at a time and keeps each in <dir>/<video>.json. A failed run is remembered until the next
  * try, so the dashboard can say why.

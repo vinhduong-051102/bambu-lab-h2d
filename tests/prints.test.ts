@@ -98,6 +98,19 @@ describe('PrintRecorder', () => {
     expect(existsSync(journal.photoPath(print.id, print.photos[0].name)!)).toBe(true);
   });
 
+  it('tells when a print it watched ends', async () => {
+    const ended: string[] = [];
+    const watching = new PrintRecorder(journal, store, undefined, { onEnded: (r) => ended.push(`${r.job_name}:${r.status}`) });
+    recorder.stop();
+    watching.start();
+    setState(store, 'IDLE', null);
+    setState(store, 'RUNNING', 'Plate01_Bracket');
+    setState(store, 'FAILED', 'Plate01_Bracket');
+    await watching.idle();
+    watching.stop();
+    expect(ended).toEqual(['Plate01_Bracket:failed']);
+  });
+
   it('marks a failed print, and still records one without settings or camera frame', async () => {
     frame = null;
     setState(store, 'IDLE', null);

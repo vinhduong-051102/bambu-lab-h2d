@@ -423,6 +423,19 @@ describe('AI tối ưu: every setting Studio describes', () => {
       expect(session.settings_before).toEqual({ 'filament#1:fan_max_speed': '100,100' });
       await store.markApplied(session.id, { changes: [{ target: 'filament', filament: 1, key: 'fan_max_speed', value: '80,80' }] });
       await store.saveFeedback(session.id, { outcome: 'success', issues: [], note: '' });
+      await store.saveVideoReview(session.id, {
+        video: 'video_2026-10-12_00-32-49.mp4',
+        model: 'claude-opus-5-5',
+        at: '2026-10-01T12:00:00.000Z',
+        print_id: null,
+        frames_at: [0, 50, 100],
+        summary: 'Kéo sợi nhẹ.',
+        outcome_guess: 'usable',
+        issues: ['stringing'],
+        observations: [],
+        suggestions: ['Tăng retraction'],
+        used: { at: '2026-10-01T12:05:00.000Z', print_id: '20261001-120000-abcdef' },
+      });
       const [past] = await store.pastPrints(fullRequest);
       expect(past.changes).toEqual([{ key: 'filament#1:fan_max_speed', label: 'Fan max speed (fan_max_speed)', before: '100,100', after: '80,80' }]);
     } finally {
@@ -676,12 +689,30 @@ describe('AI sessions: past prints in the prompt', () => {
 
   const petg: StudioRequest = { ...studioRequest, filaments: [{ preset: 'Bambu PETG HF @BBL H2D', type: 'PETG' }] };
 
-  it('keeps only applied and reported prints of the same material and nozzle', async () => {
+  /** A timelapse review the user chose for later prints */
+  const chosen = (suggestions: string[], outcome: 'success' | 'usable' | 'failed' = 'usable') => ({
+    video: 'video_2026-10-12_00-32-49.mp4',
+    model: 'claude-opus-5-5',
+    at: '2026-10-01T12:00:00.000Z',
+    print_id: null,
+    frames_at: [0, 50, 100],
+    summary: 'Góc trái bong khỏi bàn từ giữa bản in.',
+    outcome_guess: outcome,
+    issues: ['warping' as const],
+    observations: [{ frame: 2, problem: 'Góc trái cong lên' }],
+    suggestions,
+    used: { at: '2026-10-01T12:05:00.000Z', print_id: '20261001-120000-abcdef' },
+  });
+
+  it('keeps only applied prints with a chosen review, of a material in common and the same nozzle', async () => {
     const kept = await printed(studioRequest, 1);
-    await printed(studioRequest, 2, { applied: false });
-    await printed(studioRequest, 3, { feedback: null });
-    await printed(petg, 4);
-    await printed({ ...studioRequest, nozzle_diameters: [0.6, 0.6] }, 5);
+    await printed(studioRequest, 2);
+    const unapplied = await printed(studioRequest, 3, { applied: false });
+    const other = await printed(petg, 4);
+    const nozzle = await printed({ ...studioRequest, nozzle_diameters: [0.6, 0.6] }, 5);
+    // PLA only sits unused in the AMS on this PETG plate: no lesson for PLA
+    const unusedPla = await printed({ ...petg, filaments: [...petg.filaments, { preset: 'Bambu PLA Basic @BBL H2D', type: 'PLA', used: false }] }, 6);
+    for (const s of [kept, unapplied, other, nozzle, unusedPla]) await store.saveVideoReview(s.id, chosen(['Thêm brim 5 mm']));
 
     const past = await store.pastPrints(studioRequest);
     expect(past).toEqual([
@@ -695,105 +726,38 @@ describe('AI sessions: past prints in the prompt', () => {
         outcome: 'Có lỗi nhưng dùng được',
         issues: ['Support khó gỡ'],
         note: 'Support dính chặt',
+        video_review: 'Góc trái bong khỏi bàn từ giữa bản in. Lỗi thấy: Cong vênh, bong khỏi bàn. Đề xuất: Thêm brim 5 mm',
+        review_suggestions: ['Thêm brim 5 mm'],
       },
     ]);
   });
 
-  it('puts the most similar plate first, then the newest', async () => {
-    const other = await printed({ ...studioRequest, goal: 'speed', process_preset: '0.28mm Extra Draft @BBL H2D' }, 1);
-    const older = await printed(studioRequest, 2);
-    const newer = await printed(studioRequest, 3);
-    const tiny = await printed(
-      { ...studioRequest, objects: [{ ...studioRequest.objects[0], name: 'Coin.stl', size_mm: [20, 20, 2], overhang_area_mm2: 0 }] },
-      4
-    );
-
+  it('describes the prints whose review was chosen, and asks for its advice to be followed', async () => {
+    const reviewed = await printed(studioRequest, 1, { feedback: { outcome: 'failed', issues: ['warping'], note: 'Bong góc "trái"' } });
+    await store.saveVideoReview(reviewed.id, chosen(['Giảm Part cooling fan cho PETG', ' Sấy filament trước khi in ']));
     const past = await store.pastPrints(studioRequest);
-    expect(past.map((p) => p.created_at)).toEqual([newer.created_at, older.created_at, tiny.created_at, other.created_at]);
-    expect(await store.pastPrints(studioRequest, 2)).toHaveLength(2);
-  });
-
-  it('describes past prints in the prompt, and leaves the section out without any', async () => {
-    await printed(studioRequest, 1, { feedback: { outcome: 'failed', issues: ['warping'], note: 'Bong góc "trái"' } });
-    const prompt = buildUserPrompt(studioRequest, null, null, await store.pastPrints(studioRequest));
-    expect(prompt).toContain('Kết quả in thực tế của các plate tương tự trên máy này');
+    const prompt = buildUserPrompt(studioRequest, null, null, past);
+    expect(prompt).toContain('Bản in có nhận xét timelapse người dùng chọn dùng cho lần in sau');
     expect(prompt).toContain('Đã đổi: enable_support (Bật support) 0 → 1');
     expect(prompt).toContain('Kết quả: Hỏng, phải in lại; lỗi: Cong vênh, bong khỏi bàn');
     expect(prompt).toContain('Ghi chú của người dùng: "Bong góc \\"trái\\""');
-    expect(buildUserPrompt(studioRequest, null)).not.toContain('Kết quả in thực tế');
-  });
-
-  it('counts a print the local AI reviewed from its timelapse, even before the user reports', async () => {
-    const session = await printed(studioRequest, 1, { feedback: null });
-    await store.saveVideoReview(session.id, {
-      video: 'video_2026-10-12_00-32-49.mp4',
-      model: 'claude-opus-5-5',
-      at: '2026-10-01T12:00:00.000Z',
-      print_id: null,
-      frames_at: [0, 50, 100],
-      summary: 'Góc trái bong khỏi bàn từ giữa bản in.',
-      outcome_guess: 'usable',
-      issues: ['warping'],
-      observations: [{ frame: 2, problem: 'Góc trái cong lên' }],
-      suggestions: ['Thêm brim 5 mm'],
-      used: { at: '2026-10-01T12:05:00.000Z', print_id: '20261001-120000-abcdef' },
-    });
-    const [past] = await store.pastPrints(studioRequest);
-    expect(past).toMatchObject({ outcome: 'người dùng chưa báo', issues: [], note: '' });
-    expect(past.video_review).toBe('Góc trái bong khỏi bàn từ giữa bản in. Lỗi thấy: Cong vênh, bong khỏi bàn. Đề xuất: Thêm brim 5 mm');
-    expect(buildUserPrompt(studioRequest, null, null, [past])).toContain('Claude xem timelapse');
-  });
-
-  it('puts a print whose review the user chose first, and asks for its advice to be followed', async () => {
-    // Less alike than the newer print, but its review was chosen for later prints
-    const reviewed = await printed({ ...studioRequest, goal: 'speed', process_preset: '0.28mm Extra Draft @BBL H2D' }, 1, {
-      feedback: { outcome: 'usable', issues: ['weak'], note: '' },
-    });
-    // Printed before the review was chosen, so it did not follow it
-    await printed(studioRequest, 2);
-    await store.saveVideoReview(reviewed.id, {
-      video: 'video_2026-10-12_00-32-49.mp4',
-      model: 'claude-opus-5-5',
-      at: '2026-10-01T12:00:00.000Z',
-      print_id: null,
-      frames_at: [0, 50, 100],
-      summary: 'Thành bên tách lớp.',
-      outcome_guess: 'usable',
-      issues: ['weak'],
-      observations: [],
-      suggestions: ['Giảm Part cooling fan cho PETG', ' Sấy filament trước khi in '],
-      used: { at: '2026-10-01T12:05:00.000Z', print_id: '20261001-120000-abcdef' },
-    });
-    const past = await store.pastPrints(studioRequest);
-    expect(past.map((p) => p.created_at)[0]).toBe(reviewed.created_at);
-    expect(past[0].review_suggestions).toEqual(['Giảm Part cooling fan cho PETG', 'Sấy filament trước khi in']);
-    expect(past[1].review_suggestions).toBeUndefined();
-
-    const prompt = buildUserPrompt(studioRequest, null, null, past);
+    expect(prompt).toContain('Claude xem timelapse');
     expect(prompt).toContain('Người dùng đã chọn "Dùng cho lần in sau" cho nhận xét timelapse');
     expect(prompt).toContain('   1.1. Giảm Part cooling fan cho PETG');
     expect(prompt).toContain('   1.2. Sấy filament trước khi in');
-    expect(prompt).toContain('Các bản in khác thành công không phải lý do để bỏ qua');
-    // No chosen review: no such request
-    expect(buildUserPrompt(studioRequest, null, null, past.slice(1))).not.toContain('Dùng cho lần in sau');
+    expect(buildUserPrompt(studioRequest, null)).not.toContain('Dùng cho lần in sau');
   });
 
-  it('follows a chosen review once: applying the session that followed it makes it history', async () => {
+  it('counts a chosen review before the user reports', async () => {
+    const session = await printed(studioRequest, 1, { feedback: null });
+    await store.saveVideoReview(session.id, chosen(['Thêm brim 5 mm']));
+    const [past] = await store.pastPrints(studioRequest);
+    expect(past).toMatchObject({ outcome: 'người dùng chưa báo', issues: [], note: '' });
+  });
+
+  it('follows a chosen review once: applying the session that followed it takes it out', async () => {
     const reviewed = await printed(studioRequest, 1, { feedback: { outcome: 'failed', issues: ['warping'], note: '' } });
-    const review = {
-      video: 'video_2026-10-12_00-32-49.mp4',
-      model: 'claude-opus-5-5',
-      at: '2026-10-01T12:00:00.000Z',
-      print_id: null,
-      frames_at: [0, 50, 100],
-      summary: 'Góc trái bong khỏi bàn.',
-      outcome_guess: 'failed' as const,
-      issues: ['warping' as const],
-      observations: [],
-      suggestions: ['Tăng Bed temperature'],
-      used: { at: '2026-10-01T12:05:00.000Z', print_id: '20261001-120000-abcdef' },
-    };
-    await store.saveVideoReview(reviewed.id, review);
+    await store.saveVideoReview(reviewed.id, chosen(['Tăng Bed temperature'], 'failed'));
 
     // Re-asked without applying: the advice still stands
     const unapplied = await store.create(studioRequest, supportResult, null, new Date(2026, 9, 1, 10, 0, 2));
@@ -803,22 +767,17 @@ describe('AI sessions: past prints in the prompt', () => {
     const followed = await store.create(studioRequest, supportResult, null, new Date(2026, 9, 1, 10, 0, 3));
     await store.markApplied(followed.id, { changes: [{ key: 'enable_support', value: '1' }] });
     expect((await store.get(reviewed.id))?.review_followed?.by).toBe(followed.id);
-
-    const [past] = (await store.pastPrints(studioRequest)).filter((p) => p.created_at === reviewed.created_at);
-    expect(past.review_suggestions).toBeUndefined();
-    expect(past.review_followed_at).toBeDefined();
-    const prompt = buildUserPrompt(studioRequest, null, null, [past]);
-    expect(prompt).not.toContain('Dùng cho lần in sau');
-    expect(prompt).toContain('Không tăng hay giảm thêm theo nhận xét này');
+    expect(await store.pastPrints(studioRequest)).toEqual([]);
     expect((await store.create(studioRequest, supportResult, null, new Date(2026, 9, 1, 10, 0, 4))).followed_reviews).toBeUndefined();
 
     // A new review chosen for the print is followed again
-    await store.saveVideoReview(reviewed.id, { ...review, suggestions: ['Thêm brim 5 mm'] });
+    await store.saveVideoReview(reviewed.id, chosen(['Thêm brim 5 mm']));
     expect((await store.pastPrints(studioRequest))[0].review_suggestions).toEqual(['Thêm brim 5 mm']);
   });
 
-  it('sends past prints to the AI through the API', async () => {
+  it('sends chosen reviews to the AI through the API', async () => {
     const session = await printed(studioRequest, 1);
+    await store.saveVideoReview(session.id, chosen(['Thêm brim 5 mm']));
     setAiSessionStore(store);
     const stateStore = new PrinterStateStore('TEST_SERIAL_AI_PAST');
     const capabilityRegistry = new CapabilityRegistry();

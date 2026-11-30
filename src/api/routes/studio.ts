@@ -18,7 +18,10 @@ import {
   type ProposalSource,
   type StudioRequest,
 } from '../../domain/studio/aiOptimize';
-import { AiSessionStore, appliedSchema, feedbackSchema, PRINT_ISSUE_LABELS, PRINT_OUTCOME_LABELS } from '../../domain/studio/aiSessions';
+import { AiSessionStore, appliedSchema, feedbackSchema, keepDefects, PRINT_ISSUE_LABELS, PRINT_OUTCOME_LABELS } from '../../domain/studio/aiSessions';
+import { PrintJournal } from '../../domain/prints/PrintJournal';
+import { describeLessons } from '../../domain/prints/printLessons';
+import { readReviews } from '../../domain/timelapse/TimelapseReviewer';
 import { listStudioImports, removedDir, removeStudioImport, safeFileName, saveStudioImport, STUDIO_FILE_RE, type StudioImport } from '../../domain/studio/studioImports';
 import { handler, json, readJsonBody } from '../http';
 import { partsSection } from './parts';
@@ -154,6 +157,7 @@ export const removeStudioImportFile = handler<{ name: string }>(async ({ params 
 
 let proposalSourceOverride: ProposalSource | null = null;
 let sessionStoreOverride: AiSessionStore | null = null;
+let historyOverride: { journal: PrintJournal; reviewsDir: string } | null = null;
 
 /** Tests replace the Claude call with a canned proposal; null restores it */
 export function setAiProposalSource(source: ProposalSource | null): void {
@@ -165,7 +169,23 @@ export function setAiSessionStore(store: AiSessionStore | null): void {
   sessionStoreOverride = store;
 }
 
+/** Tests read the print history and the timelapse reviews from temporary folders; null restores the env ones */
+export function setAiPrintHistory(history: { journal: PrintJournal; reviewsDir: string } | null): void {
+  historyOverride = history;
+}
+
 const sessionStore = () => sessionStoreOverride ?? new AiSessionStore(path.resolve(env.STUDIO_AI_DATA_DIR));
+const printJournal = () => historyOverride?.journal ?? new PrintJournal(path.resolve(env.PRINT_HISTORY_DIR));
+const reviewsDir = () => historyOverride?.reviewsDir ?? path.resolve(env.TIMELAPSE_CACHE_DIR, 'reviews');
+
+// The prints the prompt learns from
+const LESSON_PRINTS = 300;
+
+/** The prompt's sections on what the print history teaches about this plate (printLessons.ts) */
+async function lessonsSection(request: StudioRequest): Promise<string[]> {
+  const [prints, reviews] = await Promise.all([printJournal().list(LESSON_PRINTS), readReviews(reviewsDir())]);
+  return describeLessons(request, prints, reviews);
+}
 
 /** The plate description Studio wrote, or the 400 response explaining what is wrong with it */
 function parseStudioRequest(body: unknown): StudioRequest | Response {
@@ -219,7 +239,8 @@ export const aiOptimize = handler(async ({ request, printerService }) => {
       source,
       await loadFollowUp(parsed),
       await sessionStore().pastPrints(parsed),
-      await partsSection(parsed)
+      await partsSection(parsed),
+      await lessonsSection(parsed)
     );
   } catch (err) {
     if (err instanceof AiOptimizeError) {
@@ -250,7 +271,8 @@ export const aiOptimizePrompt = handler(async ({ request, printerService }) => {
     printerService.stateStore.getState(),
     await loadFollowUp(parsed),
     await sessionStore().pastPrints(parsed),
-    await partsSection(parsed)
+    await partsSection(parsed),
+    await lessonsSection(parsed)
   );
   return json({ success: true, system: prompts.system + PROGRESS_NOTES_PROMPT, user: prompts.user, schema: PROPOSAL_JSON_SCHEMA });
 });
@@ -311,10 +333,18 @@ export const markAiSessionApplied = handler<{ id: string }>(async ({ request, pa
   return session ? json({ success: true, applied_at: session.applied?.at }) : sessionNotFound();
 });
 
-// POST /api/studio/ai-sessions/:id/feedback - {outcome, issues, note}: how the print with these settings came out
+// POST /api/studio/ai-sessions/:id/feedback - {outcome, issues, note}: how the print with these settings came out,
+// copied to the newest print made with them, where "AI tối ưu" learns from it
 export const saveAiSessionFeedback = handler<{ id: string }>(async ({ request, params }) => {
   const body = feedbackSchema.safeParse(await readJsonBody(request));
   if (!body.success) return invalidPayload(body.error);
   const session = await sessionStore().saveFeedback(params.id, body.data);
-  return session ? json({ success: true, feedback_at: session.feedback?.at }) : sessionNotFound();
+  if (!session) return sessionNotFound();
+  const print = (await printJournal().list(LESSON_PRINTS)).find((p) => p.setup?.ai_session_id === session.id);
+  if (print) {
+    await printJournal().update(print.id, (r) => {
+      r.feedback = { ...keepDefects(body.data, r.feedback), at: session.feedback!.at };
+    });
+  }
+  return json({ success: true, feedback_at: session.feedback?.at });
 });

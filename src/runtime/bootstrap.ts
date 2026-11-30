@@ -16,6 +16,7 @@ import { PrintJournal } from '../domain/prints/PrintJournal';
 import { PrintRecorder } from '../domain/prints/PrintRecorder';
 import { setRuntime, type GatewayRuntime } from './runtime';
 import { followUpCadJobs } from '../api/routes/cad';
+import { reviewAfterPrint } from '../api/routes/timelapse';
 import path from 'path';
 import { refreshPlans } from '../domain/ai/keyVault';
 import { loadState } from '../domain/keyvault/keyVaultClient';
@@ -68,7 +69,14 @@ export async function startGateway(): Promise<StartedGateway> {
   }, 10 * 60_000);
 
   // Print history: a record per print, with the camera's photo when it ends
-  const printRecorder = new PrintRecorder(new PrintJournal(path.resolve(env.PRINT_HISTORY_DIR)), stateStore, cameraService);
+  // and Claude's review of its timelapse once it ends, so "AI tối ưu" learns how it came out without a report
+  const printRecorder = new PrintRecorder(new PrintJournal(path.resolve(env.PRINT_HISTORY_DIR)), stateStore, cameraService, {
+    onEnded: env.TIMELAPSE_AUTO_REVIEW
+      ? (record) => {
+          reviewAfterPrint(record.id).catch((err) => logger.warn({ err: err instanceof Error ? err.message : err, id: record.id }, 'Could not review the timelapse of a print'));
+        }
+      : undefined,
+  });
   printRecorder.start();
 
   // AI models end in their workers, not here: now and then see which ended, so a retry's outcome is learned from and a

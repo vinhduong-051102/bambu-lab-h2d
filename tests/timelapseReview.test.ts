@@ -19,7 +19,7 @@ import {
   type FrameSource,
   type VisionModel,
 } from '../src/domain/timelapse/TimelapseReviewer';
-import { setTimelapseStores } from '../src/api/routes/timelapse';
+import { reviewAfterPrint, setTimelapseStores } from '../src/api/routes/timelapse';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ReviewResult } from '../src/ui/prints/TimelapseReview';
@@ -229,6 +229,26 @@ describe('Timelapse review API', () => {
     const picked = await app.inject({ method: 'POST', url: `/api/timelapse/${VIDEO_NAME}/review/use`, payload: { print_id: print.id } });
     expect(picked.statusCode).toBe(200);
     expect((await journal.get(print.id))?.video_review?.used?.print_id).toBe(print.id);
+  });
+
+  it('reviews the timelapse of a print once it ended, without choosing it for later prints', async () => {
+    const other = await journal.create('Plate02', null, null);
+    await reviewAfterPrint(other.id, [0]);
+    expect((await app.inject({ method: 'GET', url: `/api/timelapse/${VIDEO_NAME}/review` })).json().status).toBe('none');
+
+    // The video ended at 20:21 by the printer's listing
+    const print = await journal.create('Plate01', null, null);
+    await journal.update(print.id, (r) => {
+      r.status = 'finished';
+      r.ended_at = '2026-10-12T20:15:00.000Z';
+    });
+    await reviewAfterPrint(print.id, [0]);
+    const done = await waitDone();
+    expect(done.review).toMatchObject({ print_id: print.id, used: null });
+    expect(model.prompts).toHaveLength(1);
+    // Reviewed already: not again
+    await reviewAfterPrint(print.id, [0]);
+    expect(model.prompts).toHaveLength(1);
   });
 
   it('refuses prints and videos that do not exist', async () => {

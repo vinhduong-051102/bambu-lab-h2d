@@ -11,6 +11,8 @@ export interface PrintRecorderOptions {
   /** Wait after the print ends before the camera shot, so the toolhead has parked */
   photoDelayMs?: number;
   now?: () => Date;
+  /** Told when a print it watched ends, with how (not for prints that ended while the gateway was off) */
+  onEnded?: (record: PrintRecord) => void;
 }
 
 /**
@@ -29,6 +31,7 @@ export class PrintRecorder {
   private unsubscribe: (() => void) | null = null;
   private readonly photoDelayMs: number;
   private readonly now: () => Date;
+  private readonly onEnded: ((record: PrintRecord) => void) | undefined;
 
   constructor(
     private readonly journal: PrintJournal,
@@ -38,6 +41,7 @@ export class PrintRecorder {
   ) {
     this.photoDelayMs = options.photoDelayMs ?? 8000;
     this.now = options.now ?? (() => new Date());
+    this.onEnded = options.onEnded;
   }
 
   start(): void {
@@ -108,11 +112,12 @@ export class PrintRecorder {
     if (!record) return;
     this.current = null;
     const endedAt = this.now();
-    await this.journal.update(record.id, (r) => {
+    const ended = await this.journal.update(record.id, (r) => {
       r.status = status;
       r.ended_at = endedAt.toISOString();
     });
     logger.info({ id: record.id, status }, '[PRINT HISTORY] Print ended');
+    if (ended) this.onEnded?.(ended);
 
     if (!this.camera) return;
     await new Promise((resolve) => setTimeout(resolve, this.photoDelayMs));
