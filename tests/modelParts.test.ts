@@ -15,7 +15,10 @@ import {
   describeFeature,
   describeParts,
   findImportFile,
+  findProjectObject,
   matchParts,
+  MAX_OBJECTS,
+  pickObjects,
   ModelParts,
   ModelPartsStore,
   partSettings,
@@ -28,6 +31,7 @@ import type { VisionModel } from '../src/domain/timelapse/TimelapseReviewer';
 import { setModelParts } from '../src/api/routes/parts';
 import { setAiProposalSource, setAiSessionStore } from '../src/api/routes/studio';
 import { AiSessionStore } from '../src/domain/studio/aiSessions';
+import { strToU8, zipSync } from 'fflate';
 import { createTestApp, type TestApp } from './helpers/testApp';
 
 const object = (name: string, height = 11) => ({
@@ -113,6 +117,28 @@ describe('finding the mesh of a Studio object', () => {
     expect(analysisKey(content, object('a.stl'))).toBe(analysisKey(content, object('b.stl')));
     expect(analysisKey(content, object('a.stl'))).not.toBe(analysisKey(content, object('a.stl', 22)));
     expect(analysisKey(content, object('a.stl'))).toMatch(/^[a-f0-9]{32}$/);
+  });
+});
+
+/** A Bambu Studio project 3MF holding these objects, as Studio names them in model_settings.config */
+const projectWith = (names: string[]) =>
+  Buffer.from(
+    zipSync({
+      'Metadata/model_settings.config': strToU8(
+        `<config>${names.map((n, i) => `<object id="${i + 1}"><metadata key="name" value="${n}"/><part id="${i + 10}" subtype="normal_part"><metadata key="name" value="${n} part"/></part></object>`).join('')}</config>`
+      ),
+    })
+  );
+
+describe('picking the objects to measure', () => {
+  it('measures copies once and the largest objects first, up to the limit, in plate order', () => {
+    const sized = (name: string, volume: number) => ({ ...object(name), size_mm: [volume / 100, 10, 10] as [number, number, number], volume_mm3: volume });
+    const objects = [sized('pin', 50), sized('pin (2)', 50), ...Array.from({ length: MAX_OBJECTS + 1 }, (_, i) => sized(`part_${i}`, 1000 + i * 100))];
+    const { picked, copies, left_out } = pickObjects({ objects });
+    expect(copies).toBe(1);
+    expect(picked).toHaveLength(MAX_OBJECTS);
+    expect(left_out).toEqual(['pin', 'part_0']);
+    expect(picked[0].name).toBe('part_1');
   });
 });
 
@@ -203,9 +229,11 @@ describe('comparing parts', () => {
 /** A mesh worker that answers with canned parts and writes the two renders */
 class FakeWorker implements PartsWorker {
   calls = 0;
+  asked: { file: string; object?: string }[] = [];
   constructor(private readonly dir: string, private readonly matched = true) {}
-  async analyze(_file: string, key: string) {
+  async analyze(file: string, key: string, _target: unknown, object?: string) {
     this.calls++;
+    this.asked.push({ file, ...(object ? { object } : {}) });
     await fs.mkdir(path.join(this.dir, key), { recursive: true });
     await fs.writeFile(path.join(this.dir, key, 'views.png'), 'png');
     await fs.writeFile(path.join(this.dir, key, 'parts.png'), 'png');
@@ -286,6 +314,33 @@ describe('measuring and naming a model', () => {
     const retried = await parts.analyze(object('Plate07.stl'), { retryNaming: true });
     expect(retried?.naming_error).toBeUndefined();
     expect(retried?.components?.[0].name).toBe('vành mâm');
+  });
+
+  it('finds an object of a CAD plate inside the project 3MF that holds it, and asks for that object alone', async () => {
+    await fs.writeFile(path.join(imports, 'Lich.3mf'), projectWith(['base', 'front_panel']));
+    await fs.writeFile(path.join(imports, 'Broken.3mf'), 'not a zip');
+    expect(await findProjectObject(imports, 'front_panel')).toBe('Lich.3mf');
+    expect(await findProjectObject(imports, 'Plate07')).toBeNull();
+
+    const worker = new FakeWorker(analyses);
+    const parts = new ModelParts(imports, new ModelPartsStore(analyses), worker, new FakeNamer());
+    const result = await parts.analyze(object('front_panel'));
+    expect(worker.asked).toEqual([{ file: 'Lich.3mf', object: 'front_panel' }]);
+    expect(result).toMatchObject({ file: 'Lich.3mf', source_object: 'front_panel', matched: true });
+    // A file named after the object still wins
+    await parts.analyze(object('Plate07.stl'));
+    expect(worker.asked[1]).toEqual({ file: 'Plate07.stl' });
+  });
+
+  it('still finds an analysis once its file left the import folder, by the object name and placement', async () => {
+    const parts = new ModelParts(imports, new ModelPartsStore(analyses), new FakeWorker(analyses), new FakeNamer());
+    const made = await parts.analyze(object('Plate07.stl'));
+    await fs.rm(path.join(imports, 'Plate07.stl'));
+    expect(await parts.locate(object('Plate07.stl'))).toBeNull();
+    expect(await parts.cached(object('Plate07_fixed(1).stl'))).toEqual(made);
+    expect(await parts.analyze(object('Plate07.stl'))).toEqual(made);
+    // Another placement is another analysis
+    expect(await parts.cached(object('Plate07.stl', 30))).toBeNull();
   });
 
   it('keeps an object placed unlike its file as unmatched, without asking Claude', async () => {

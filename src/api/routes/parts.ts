@@ -3,7 +3,8 @@ import type { Doctor } from '../../domain/retryDoctor';
 import { env } from '../../config/env';
 import { PrintJournal, type PrintRecord } from '../../domain/prints/PrintJournal';
 import type { StudioRequest } from '../../domain/studio/aiOptimize';
-import { describeFeature, describeParts, MeshPartsWorker, ModelParts, ModelPartsStore, objectsOf, type ModelAnalysis, type PrintWithParts } from '../../domain/studio/modelParts';
+import { describeFeature, describeParts, MeshPartsWorker, ModelParts, ModelPartsStore, objectsOf, pickObjects, type ModelAnalysis, type PrintWithParts } from '../../domain/studio/modelParts';
+import { logger } from '../../logger/logger';
 import { ClaudeCodeVision } from '../../domain/timelapse/TimelapseReviewer';
 import { getTask, startTask } from '../../domain/backgroundTasks';
 import { handler, json } from '../http';
@@ -67,7 +68,15 @@ export async function partsSection(request: StudioRequest): Promise<string[]> {
   const parts = modelParts();
   if (!parts.enabled) return [];
   const work = (async () => {
-    const current = await Promise.all(objectsOf(request).map((o) => parts.analyze(o, { nameWithinMs: NAME_WITHIN_MS }).catch(() => null)));
+    const objects = await pickLogged(request.objects, 'AI tối ưu');
+    const current = await Promise.all(
+      objects.map((o) =>
+        parts.analyze(o, { nameWithinMs: NAME_WITHIN_MS }).catch((err) => {
+          logger.warn({ object: o.name, err: err instanceof Error ? err.message : String(err) }, '[PARTS] Measuring an object failed');
+          return null;
+        })
+      )
+    );
     return describeParts(current.filter((a): a is ModelAnalysis => !!a), await printsWithParts());
   })();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -83,7 +92,28 @@ export async function partsSection(request: StudioRequest): Promise<string[]> {
 export function analyzeInBackground(objects: StudioRequest['objects']): void {
   const parts = modelParts();
   if (!parts.enabled) return;
-  for (const object of objectsOf({ objects })) parts.analyze(object).catch(() => {});
+  void pickLogged(objects, 'bản in gửi từ Studio').then((picked) => {
+    for (const object of picked) {
+      parts.analyze(object).catch((err) =>
+        logger.warn({ object: object.name, err: err instanceof Error ? err.message : String(err) }, '[PARTS] Measuring an object failed')
+      );
+    }
+  });
+}
+
+/**
+ * The plate's objects worth measuring (modelParts.pickObjects), saying in the log what is left out: objects beyond
+ * MAX_OBJECTS, and those with neither a mesh in Studio's import folder nor an analysis kept, which were skipped
+ * silently before
+ */
+async function pickLogged(objects: StudioRequest['objects'], why: string): Promise<StudioRequest['objects']> {
+  const { picked, copies, left_out } = pickObjects({ objects });
+  const parts = modelParts();
+  const missing = (await Promise.all(picked.map(async (o) => ((await parts.locate(o)) || (await parts.cached(o)) ? null : o.name)))).filter(Boolean);
+  if (left_out.length || missing.length) {
+    logger.info({ why, objects: objects.length, copies, left_out, missing }, '[PARTS] Some objects of the plate are not measured');
+  }
+  return picked as StudioRequest['objects'];
 }
 
 interface ObjectParts {
@@ -98,7 +128,12 @@ async function partsOfPrint(print: PrintRecord, measure: boolean): Promise<Objec
   const parts = modelParts();
   return Promise.all(
     objectsOf(print.setup!).map(async (object) => {
-      if (!(await parts.locate(object))) return { name: object.name, status: 'missing' as const, analysis: null };
+      // Its file gone from Studio's imports, an analysis made before still counts
+      if (!(await parts.locate(object))) {
+        const kept = await parts.cached(object);
+        if (!kept) return { name: object.name, status: 'missing' as const, analysis: null };
+        return { name: object.name, status: 'done' as const, analysis: { ...kept, features: kept.features.map((f) => ({ ...f, text: describeFeature(f) })) } };
+      }
       const analysis = measure ? await parts.analyze(object, { retryNaming: true }) : await parts.cached(object);
       if (!analysis) return { name: object.name, status: 'pending' as const, analysis: null };
       return { name: object.name, status: 'done' as const, analysis: { ...analysis, features: analysis.features.map((f) => ({ ...f, text: describeFeature(f) })) } };

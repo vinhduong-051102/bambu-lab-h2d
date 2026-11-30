@@ -73,6 +73,101 @@ def load_mesh(path):
     return mesh
 
 
+CORE_NS = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+PROD_NS = "{http://schemas.microsoft.com/3dmanufacturing/production/2015/06}"
+
+
+def matrix_3mf(text):
+    """A 3MF transform ("m00 m01 m02 m10 ... m32", points as row vectors) as a 4x4 matrix for column vectors"""
+    if not text:
+        return np.eye(4)
+    m = np.array([float(v) for v in text.split()]).reshape(4, 3)
+    out = np.eye(4)
+    out[:3, :3] = m[:3].T
+    out[:3, 3] = m[3]
+    return out
+
+
+def mesh_of(element):
+    """The vertices and triangles of a 3MF <object> with its own <mesh>, or None"""
+    mesh = element.find(f"{CORE_NS}mesh")
+    if mesh is None:
+        return None
+    vertices = np.array([[float(v.get(a)) for a in ("x", "y", "z")] for v in mesh.iter(f"{CORE_NS}vertex")])
+    faces = np.array([[int(t.get(a)) for a in ("v1", "v2", "v3")] for t in mesh.iter(f"{CORE_NS}triangle")])
+    return vertices, faces
+
+
+def load_3mf_objects(path, name):
+    """
+    The objects called `name` in a Bambu Studio project 3MF, each placed as on its plate (component and item
+    transforms applied), modifiers and negative parts left out. Studio keeps the object names in
+    Metadata/model_settings.config and each object's mesh in 3D/Objects/*.model.
+    """
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        models = {}
+
+        def model(part):
+            part = part.lstrip("/")
+            if part not in models:
+                models[part] = ET.fromstring(z.read(part)) if part in names else None
+            return models[part]
+
+        wanted = []
+        if "Metadata/model_settings.config" in names:
+            config = ET.fromstring(z.read("Metadata/model_settings.config"))
+            for obj in config.iter("object"):
+                own = next((m.get("value") for m in obj.findall("metadata") if m.get("key") == "name"), None)
+                if own == name:
+                    normal = {p.get("id") for p in obj.findall("part") if p.get("subtype", "normal_part") == "normal_part"}
+                    wanted.append((obj.get("id"), normal))
+        root = model("3D/3dmodel.model")
+        if root is None:
+            raise ValueError("File 3MF không có 3D/3dmodel.model.")
+        objects = {o.get("id"): o for o in root.iter(f"{CORE_NS}object")}
+        # A plain 3MF names its objects in the model itself
+        if not wanted:
+            wanted = [(o.get("id"), None) for o in objects.values() if o.get("name") == name]
+        items = {i.get("objectid"): matrix_3mf(i.get("transform")) for i in root.iter(f"{CORE_NS}item")}
+
+        meshes = []
+        for object_id, normal in wanted:
+            obj = objects.get(object_id)
+            if obj is None:
+                continue
+            pieces = []
+            own = mesh_of(obj)
+            if own is not None:
+                pieces.append((own, np.eye(4)))
+            for comp in obj.iter(f"{CORE_NS}component"):
+                if normal and comp.get("objectid") not in normal:
+                    continue
+                sub = model(comp.get(f"{PROD_NS}path") or "3D/3dmodel.model")
+                target = next((o for o in sub.iter(f"{CORE_NS}object") if o.get("id") == comp.get("objectid")), None) if sub is not None else None
+                data = mesh_of(target) if target is not None else None
+                if data is not None:
+                    pieces.append((data, matrix_3mf(comp.get("transform"))))
+            if not pieces:
+                continue
+            parts = []
+            for (vertices, faces), matrix in pieces:
+                part = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+                part.apply_transform(matrix)
+                parts.append(part)
+            mesh = trimesh.util.concatenate(parts)
+            mesh.apply_transform(items.get(object_id, np.eye(4)))
+            mesh = trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces, process=True)
+            if len(mesh.faces):
+                meshes.append(mesh)
+    if not meshes:
+        raise ValueError(f"Không tìm thấy vật thể \"{name}\" trong file 3MF.")
+    return meshes
+
+
 def studio_numbers(mesh):
     """What the Studio patch reports for an object (ai_describe_object), for this mesh as it is"""
     tris = mesh.triangles
@@ -106,6 +201,30 @@ def axis_turns():
     return turns
 
 
+def plate_turns(hull, want):
+    """
+    For each axis turn that stands the mesh as tall as Studio's object, the turn about the plate's normal (any
+    angle) whose footprint fits Studio's best: arranging and the rotate tool turn objects by odd angles
+    """
+    turns = []
+    angles = np.radians(np.arange(0, 180, 0.25))
+    for turn in axis_turns():
+        points = hull @ turn.T
+        if rel(np.ptp(points[:, 2]), want[2], 0.5) > SIZE_TOLERANCE:
+            continue
+        xy = points[:, :2] - points[:, :2].mean(axis=0)
+        cos, sin = np.cos(angles), np.sin(angles)
+        # Each angle's footprint: x' = x cos - y sin, y' = x sin + y cos
+        wide = np.ptp(np.outer(xy[:, 0], cos) - np.outer(xy[:, 1], sin), axis=0)
+        deep = np.ptp(np.outer(xy[:, 0], sin) + np.outer(xy[:, 1], cos), axis=0)
+        i = int(np.argmin(np.abs(wide - want[0]) + np.abs(deep - want[1])))
+        if np.isclose(angles[i] % (np.pi / 2), 0):
+            continue  # an axis turn, tried already
+        about_z = np.array([[cos[i], -sin[i], 0], [sin[i], cos[i], 0], [0, 0, 1]])
+        turns.append(about_z @ turn)
+    return turns
+
+
 def rel(a, b, floor):
     return abs(a - b) / max(abs(b), floor)
 
@@ -116,9 +235,10 @@ def orient(mesh, target):
     if not target:
         return mesh, {"matched": None, "turn": None, "scale": 1.0}
     want = np.array(target["size_mm"], dtype=float)
+    hull = mesh.convex_hull.vertices
     best = None
-    for turn in axis_turns():
-        extents = np.abs(turn @ mesh.extents)
+    for turn in axis_turns() + plate_turns(hull, want):
+        extents = np.ptp(hull @ turn.T, axis=0)
         ratios = want / np.maximum(extents, 1e-6)
         if ratios.max() / ratios.min() > 1 + SIZE_TOLERANCE:
             continue
@@ -140,7 +260,7 @@ def orient(mesh, target):
     error, candidate, turn, scale = best
     if error > MATCH_TOLERANCE:
         return None, {"matched": False, "reason": f"Hướng đặt trong Studio không khớp file (sai lệch {error:.2f}).", "error": r2(error)}
-    return candidate, {"matched": True, "turn": turn.astype(int).tolist(), "scale": round(scale, 4), "error": r2(error)}
+    return candidate, {"matched": True, "turn": np.round(turn, 4).tolist(), "scale": round(scale, 4), "error": r2(error)}
 
 
 def place(mesh):
@@ -453,9 +573,14 @@ def faces_in(mesh, where):
 
 # ---------- Run ----------
 
-def analyse(path, target=None, views_dir=None):
-    mesh = load_mesh(path)
-    turned, orientation = orient(mesh, target)
+def analyse(path, target=None, views_dir=None, object_name=None):
+    """`object_name`: one object of a project 3MF holding many (a CAD plate); the copy that fits `target` best"""
+    if object_name:
+        tried = [orient(mesh, target) for mesh in load_3mf_objects(path, object_name)]
+        fits = [t for t in tried if t[0] is not None]
+        turned, orientation = min(fits, key=lambda t: t[1].get("error", 0)) if fits else tried[0]
+    else:
+        turned, orientation = orient(load_mesh(path), target)
     if turned is None:
         return {"orientation": orientation, "features": []}
     mesh = place(turned)
@@ -495,6 +620,7 @@ def analyse(path, target=None, views_dir=None):
 
 
 if __name__ == "__main__":
-    # python analyze.py model.stl [target.json] [views_dir]
+    # python analyze.py model.stl [target.json|-] [views_dir|-] [object name in a project 3MF]
     target = json.loads(Path(sys.argv[2]).read_text()) if len(sys.argv) > 2 and sys.argv[2] != "-" else None
-    print(json.dumps(analyse(sys.argv[1], target, sys.argv[3] if len(sys.argv) > 3 else None), ensure_ascii=False, indent=1))
+    views = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "-" else None
+    print(json.dumps(analyse(sys.argv[1], target, views, sys.argv[4] if len(sys.argv) > 4 else None), ensure_ascii=False, indent=1))

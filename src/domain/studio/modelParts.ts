@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { strFromU8, unzipSync } from 'fflate';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { z } from 'zod';
@@ -55,6 +56,8 @@ export interface ModelAnalysis {
   key: string;
   /** The file in Studio's import folder */
   file: string;
+  /** The object's name inside `file`, when the file is a project 3MF holding many objects */
+  source_object?: string;
   object: ObjectNumbers;
   analyzed_at: string;
   matched: boolean;
@@ -102,6 +105,56 @@ export async function findImportFile(dir: string, objectName: string): Promise<s
   return same[0] ?? null;
 }
 
+/** The object names in each project 3MF, kept while the file is unchanged */
+const projectNames = new Map<string, { stamp: string; names: Set<string> }>();
+
+/** The object names a Bambu Studio project 3MF keeps in Metadata/model_settings.config (empty for other 3MFs) */
+async function namesIn(file: string): Promise<Set<string>> {
+  const stat = await fs.stat(file).catch(() => null);
+  if (!stat) return new Set();
+  const stamp = `${stat.mtimeMs}:${stat.size}`;
+  const known = projectNames.get(file);
+  if (known?.stamp === stamp) return known.names;
+  const names = new Set<string>();
+  try {
+    const entries = unzipSync(new Uint8Array(await fs.readFile(file)), { filter: (f) => f.name === 'Metadata/model_settings.config' });
+    const config = entries['Metadata/model_settings.config'];
+    if (config) {
+      // Each <object>'s own name is its first metadata line; its parts' names come after
+      for (const object of strFromU8(config).split(/<object\s/).slice(1)) {
+        const name = object.match(/<metadata\s+key="name"\s+value="([^"]*)"/)?.[1];
+        if (name) names.add(decodeXml(name));
+      }
+    }
+  } catch {
+    // Not a zip, or a broken one: no objects to find in it
+  }
+  projectNames.set(file, { stamp, names });
+  return names;
+}
+
+const decodeXml = (s: string) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+
+/**
+ * The project 3MF in the import folder holding an object of this name (a CAD plate sent as one project: "base",
+ * "front_panel"…), newest first, or null
+ */
+export async function findProjectObject(dir: string, objectName: string): Promise<string | null> {
+  let files: string[];
+  try {
+    files = await fs.readdir(dir);
+  } catch {
+    return null;
+  }
+  const projects = files.filter((f) => !f.startsWith('.') && path.extname(f).toLowerCase() === '.3mf');
+  const stats = await Promise.all(projects.map((f) => fs.stat(path.join(dir, f)).then((s) => s.mtimeMs).catch(() => 0)));
+  const newestFirst = projects.map((f, i) => ({ f, at: stats[i] })).sort((a, b) => b.at - a.at);
+  for (const { f } of newestFirst) {
+    if ((await namesIn(path.join(dir, f))).has(objectName)) return f;
+  }
+  return null;
+}
+
 const numbersOf = (o: ObjectNumbers): ObjectNumbers => ({
   name: o.name,
   size_mm: o.size_mm.map((n) => Math.round(n * 10) / 10),
@@ -110,6 +163,12 @@ const numbersOf = (o: ObjectNumbers): ObjectNumbers => ({
   base_area_mm2: Math.round(o.base_area_mm2),
   overhang_area_mm2: Math.round(o.overhang_area_mm2),
 });
+
+/** An object by its base name and the numbers of its placement, as the analyses keep them */
+function objectKey(object: ObjectNumbers): string {
+  const { name, ...placement } = numbersOf(object);
+  return `${baseName(name)}|${JSON.stringify(placement)}`;
+}
 
 /** One analysis per file content and placement */
 export function analysisKey(content: Buffer, object: ObjectNumbers): string {
@@ -120,19 +179,25 @@ export function analysisKey(content: Buffer, object: ObjectNumbers): string {
 // ---------- The mesh worker and Claude ----------
 
 export interface PartsWorker {
-  analyze(file: string, key: string, target: ObjectNumbers): Promise<{ orientation: { matched: boolean | null; reason?: string }; size_mm?: number[]; features: PartFeature[]; views?: string[] }>;
+  /** `object`: the object's name inside a project 3MF holding many */
+  analyze(
+    file: string,
+    key: string,
+    target: ObjectNumbers,
+    object?: string
+  ): Promise<{ orientation: { matched: boolean | null; reason?: string }; size_mm?: number[]; features: PartFeature[]; views?: string[] }>;
 }
 
 export class MeshPartsWorker implements PartsWorker {
   constructor(private readonly baseUrl: string) {}
 
-  async analyze(file: string, key: string, target: ObjectNumbers) {
+  async analyze(file: string, key: string, target: ObjectNumbers, object?: string) {
     let res: Response;
     try {
       res = await fetch(new URL('/analyze', this.baseUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file, key, target }),
+        body: JSON.stringify({ file, key, target, ...(object ? { object } : {}) }),
         signal: AbortSignal.timeout(120_000),
       });
     } catch {
@@ -251,6 +316,37 @@ export class ModelPartsStore {
     await fs.rename(tmp, this.file(analysis.key));
   }
 
+  /** Every kept analysis, read again only when its file changed */
+  private readonly read = new Map<string, { stamp: number; analysis: ModelAnalysis | null }>();
+
+  /**
+   * The analysis of an object as Studio described it (its name, without copy and repair suffixes, and the numbers
+   * of its placement), whether or not its file is still in the import folder: "Xoá hết" there must not lose the
+   * analyses of the earlier prints. The newest when there are several.
+   */
+  async find(object: ObjectNumbers): Promise<ModelAnalysis | null> {
+    let names: string[];
+    try {
+      names = (await fs.readdir(this.dir)).filter((n) => /^[a-f0-9]{32}\.json$/.test(n));
+    } catch {
+      return null;
+    }
+    const wanted = objectKey(object);
+    let best: ModelAnalysis | null = null;
+    for (const name of names) {
+      const file = path.join(this.dir, name);
+      const stamp = (await fs.stat(file).catch(() => null))?.mtimeMs ?? 0;
+      let entry = this.read.get(name);
+      if (!entry || entry.stamp !== stamp) {
+        entry = { stamp, analysis: await this.get(name.slice(0, -'.json'.length)) };
+        this.read.set(name, entry);
+      }
+      const a = entry.analysis;
+      if (a && objectKey(a.object) === wanted && (!best || a.analyzed_at > best.analyzed_at)) best = a;
+    }
+    return best;
+  }
+
   /** A render of an analysis (views.png, parts.png), or null */
   async image(key: string, name: string): Promise<Buffer | null> {
     if (!/^[a-f0-9]{32}$/.test(key) || !['views.png', 'parts.png'].includes(name)) return null;
@@ -274,24 +370,30 @@ export class ModelParts {
     return this.worker !== null;
   }
 
-  /** The import file and the key of an object's analysis, or null when its mesh isn't in the import folder */
-  async locate(object: ObjectNumbers): Promise<{ file: string; key: string } | null> {
-    const file = await findImportFile(this.importDir, object.name);
+  /**
+   * The import file and the key of an object's analysis, or null when its mesh isn't in the import folder: a file
+   * named after the object, else a project 3MF holding an object of that name (`object`)
+   */
+  async locate(object: ObjectNumbers): Promise<{ file: string; key: string; object?: string } | null> {
+    const own = await findImportFile(this.importDir, object.name);
+    const project = own ? null : await findProjectObject(this.importDir, object.name);
+    const file = own ?? project;
     if (!file) return null;
     const content = await fs.readFile(path.join(this.importDir, file)).catch(() => null);
-    return content ? { file, key: analysisKey(content, object) } : null;
+    return content ? { file, key: analysisKey(content, object), ...(project ? { object: object.name } : {}) } : null;
   }
 
-  /** The analysis already made for an object, without measuring anything */
+  /** The analysis already made for an object, without measuring anything; found by its name and numbers once its file is gone */
   async cached(object: ObjectNumbers): Promise<ModelAnalysis | null> {
     const found = await this.locate(object);
-    return found ? this.store.get(found.key) : null;
+    return (found && (await this.store.get(found.key))) || this.store.find(object);
   }
 
   /**
    * An object's analysis: the kept one, else measured now and named by Claude. With `nameWithinMs`, waits that long
    * for the names before answering with the parts alone (the names are still saved when they come). With `retryNaming`,
-   * asks Claude again when it failed last time. Null when the mesh isn't in the import folder.
+   * asks Claude again when it failed last time. Without the mesh in the import folder, the analysis kept for an
+   * object of that name and placement, else null.
    */
   async analyze(
     object: ObjectNumbers,
@@ -299,8 +401,9 @@ export class ModelParts {
   ): Promise<ModelAnalysis | null> {
     if (!this.worker) return null;
     const found = await this.locate(object);
-    if (!found) return null;
-    let kept = await this.store.get(found.key);
+    if (!found) return this.store.find(object);
+    // Kept for the same object from another copy of its file: only when it was measured (else measure this one)
+    let kept = (await this.store.get(found.key)) ?? (await this.store.find(object).then((a) => (a?.matched ? a : null)));
     if (kept?.naming_error !== undefined && retryNaming) kept = { ...kept, naming_error: undefined };
     if (kept && this.isNamed(kept)) return kept;
 
@@ -328,11 +431,12 @@ export class ModelParts {
     return !a.matched || !this.namer || a.features.length === 0 || a.components !== undefined || a.naming_error !== undefined;
   }
 
-  private async measure(found: { file: string; key: string }, object: ObjectNumbers): Promise<ModelAnalysis> {
-    const result = await this.worker!.analyze(found.file, found.key, numbersOf(object));
+  private async measure(found: { file: string; key: string; object?: string }, object: ObjectNumbers): Promise<ModelAnalysis> {
+    const result = await this.worker!.analyze(found.file, found.key, numbersOf(object), found.object);
     const analysis: ModelAnalysis = {
       key: found.key,
       file: found.file,
+      ...(found.object ? { source_object: found.object } : {}),
       object: numbersOf(object),
       analyzed_at: this.now().toISOString(),
       matched: result.orientation.matched !== false,
@@ -567,5 +671,24 @@ export function describeParts(current: ModelAnalysis[], past: PrintWithParts[]):
   return lines;
 }
 
-/** The objects of a request or a print's setup, with the numbers their placement is matched against */
-export const objectsOf = (request: Pick<StudioRequest, 'objects'>): ObjectNumbers[] => request.objects.slice(0, 6);
+/** At most this many objects of a plate are measured: each new one is a Claude run to name its parts */
+export const MAX_OBJECTS = 12;
+
+/**
+ * The objects of a request or a print's setup worth measuring, with the numbers their placement is matched against:
+ * copies of one object once, then the largest first up to MAX_OBJECTS (they hold the walls, bases and overhangs that
+ * fail), in plate order. `copies` and `left_out` say what was not picked.
+ */
+export function pickObjects(request: Pick<StudioRequest, 'objects'>): { picked: ObjectNumbers[]; copies: number; left_out: string[] } {
+  const first = new Map<string, ObjectNumbers>();
+  for (const o of request.objects) if (!first.has(objectKey(o))) first.set(objectKey(o), o);
+  const distinct = [...first.values()];
+  const kept = new Set([...distinct].sort((a, b) => b.volume_mm3 - a.volume_mm3).slice(0, MAX_OBJECTS));
+  return {
+    picked: distinct.filter((o) => kept.has(o)),
+    copies: request.objects.length - distinct.length,
+    left_out: distinct.filter((o) => !kept.has(o)).map((o) => o.name),
+  };
+}
+
+export const objectsOf = (request: Pick<StudioRequest, 'objects'>): ObjectNumbers[] => pickObjects(request).picked;

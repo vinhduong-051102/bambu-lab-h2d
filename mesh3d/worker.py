@@ -17,7 +17,7 @@ They write concept.png, sides.png, source/ (the shape as Hunyuan3D made it), req
                                picture queued for the GPU, without one Claude starts at once
   POST /jobs/<id>/fix          {"parent_id", "model"}: Claude reviews and fixes that figure in this job
   POST /jobs/<id>/cancel       Drops a queued job, or stops a running one
-  POST /analyze                {file, key, target}: the parts of a model in Studio's import folder (analyze.py)
+  POST /analyze                {file, key, target, object?}: the parts of a model in Studio's import folder (analyze.py)
   POST /generate               {"image": base64} or {"text"}: one object from Hunyuan3D-2 as GLB bytes, for MCP for
                                Blender's generate_3d (its local Hunyuan3D API) in the jobs' Blender
 
@@ -140,10 +140,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def analyse(self):
-        """POST /analyze {file, key, target}: the parts of /imports/<file> placed as Studio's `target` describes it"""
+        """POST /analyze {file, key, target, object?}: the parts of /imports/<file> placed as Studio's `target`
+        describes it; `object` picks one object by name out of a project 3MF holding many"""
         body = self.body()
         name = str(body.get("file") or "")
         key = str(body.get("key") or "")
+        object_name = str(body.get("object") or "") or None
         if not ANALYSIS_KEY_RE.match(key) or not name or Path(name).name != name or name.startswith("."):
             return self.reply(400, {"ok": False, "error": "BAD_REQUEST", "message": "Tên file hoặc khóa không hợp lệ."})
         path = IMPORTS_DIR / name
@@ -151,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"ok": False, "error": "FILE_NOT_FOUND", "message": f"Không có /imports/{name}."})
         with analysing:
             try:
-                result = analyze.analyse(path, body.get("target"), ANALYSES_DIR / key)
+                result = analyze.analyse(path, body.get("target"), ANALYSES_DIR / key, object_name)
             except Exception as err:  # noqa: BLE001 - a broken mesh is the caller's answer, not a crash
                 traceback.print_exc()
                 return self.reply(422, {"ok": False, "error": "ANALYSIS_FAILED", "message": str(err)[:500]})
