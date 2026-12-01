@@ -127,16 +127,25 @@ async function pickPlan(asked: AiPlan | undefined): Promise<AiPlan | Response> {
   return problem ? json({ success: false, error: 'PLAN_NOT_CONFIGURED', message: problem }, 400) : plan;
 }
 
-const jobSchema = z.object({
-  // The Claude subscription it runs on (src/domain/ai/aiPlan.ts); default: the one picked for every task
-  plan: z.string().trim().min(1).max(200).optional(),
-  prompt: z.string().trim().min(3, 'Mô tả quá ngắn.'),
-  model: z.string().optional(),
-  // A revision: the prompt says what to change in that job's model
-  parent_id: z.string().optional(),
-  // Pictures pasted with the prompt (data: URLs or base64), for Claude to look at
-  images: imagesField,
-});
+const jobSchema = z
+  .object({
+    // The Claude subscription it runs on (src/domain/ai/aiPlan.ts); default: the one picked for every task
+    plan: z.string().trim().min(1).max(200).optional(),
+    // A new model from pictures may go without words: Claude models what the pictures show
+    prompt: z.string().trim().default(''),
+    model: z.string().optional(),
+    // A revision: the prompt says what to change in that job's model
+    parent_id: z.string().optional(),
+    // Pictures uploaded or pasted with the prompt (data: URLs or base64): a new model is designed from them
+    images: imagesField,
+  })
+  .refine((job) => job.prompt.length >= 3 || (job.prompt.length === 0 && job.images.length > 0 && !job.parent_id), {
+    message: 'Mô tả quá ngắn.',
+    path: ['prompt'],
+  });
+
+/** What a new model asked for with pictures only is listed as */
+const PICTURES_ONLY_PROMPT = 'Mô hình theo ảnh gửi kèm';
 
 const buildSchema = z.object({
   // The Claude subscription it runs on (src/domain/ai/aiPlan.ts); default: the one picked for every task
@@ -252,7 +261,8 @@ export async function recentCadJobs(limit: number): Promise<CadJob[] | null> {
   return settled;
 }
 
-// POST /api/cad/jobs - {prompt, model?, parent_id?, images?}: Claude designs a model (or changes parent_id's) in the background
+// POST /api/cad/jobs - {prompt, model?, parent_id?, images?}: Claude designs a model (or changes parent_id's) in the
+// background; a new model from pictures (uploaded or pasted) takes its shape and proportions from them, words optional
 export const createCadJob = handler(async ({ request }) => {
   const w = worker();
   if (!w) return disabled();
@@ -284,7 +294,15 @@ export const createCadJob = handler(async ({ request }) => {
   }
 
   const meta = await store().create(
-    { prompt: body.data.prompt, source: 'claude', model, plan, plan_name: planName(plan), parent_id: body.data.parent_id ?? null, title: null },
+    {
+      prompt: body.data.prompt || PICTURES_ONLY_PROMPT,
+      source: 'claude',
+      model,
+      plan,
+      plan_name: planName(plan),
+      parent_id: body.data.parent_id ?? null,
+      title: null,
+    },
     files
   );
   try {

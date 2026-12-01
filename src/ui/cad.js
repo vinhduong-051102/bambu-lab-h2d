@@ -154,7 +154,7 @@ export const REVISE_PLACEHOLDERS = {
 };
 
 export const PLACEHOLDERS = {
-  technical: 'Mô tả mô hình cần in, càng rõ kích thước càng tốt. Ví dụ: giá đỡ điện thoại nghiêng 60°, rộng 80 mm, dày 3 mm, có rãnh luồn cáp sạc.',
+  technical: 'Mô tả mô hình cần in, càng rõ kích thước càng tốt (có thể kèm ảnh: chọn ảnh hoặc dán bằng Ctrl+V). Ví dụ: giá đỡ điện thoại nghiêng 60°, rộng 80 mm, dày 3 mm, có rãnh luồn cáp sạc.',
   figure: 'Mô tả nhân vật hoặc đồ trang trí (không bắt buộc khi có ảnh; dán ảnh vào đây bằng Ctrl+V). Ví dụ: chú mèo béo ngồi đội mũ phù thủy, phong cách chibi.',
 };
 

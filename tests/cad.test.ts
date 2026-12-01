@@ -382,6 +382,53 @@ describe('AI modelling API (/api/cad)', () => {
     );
   });
 
+  it('designs a new model from pictures, with or without words, and keeps them through a retry', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]);
+
+    const res = await create({ prompt: 'Giá đỡ như ảnh, rộng 80 mm', images: [`data:image/png;base64,${png.toString('base64')}`, jpeg.toString('base64')] });
+    expect(res.statusCode).toBe(202);
+    const { job } = res.json();
+    expect(job.prompt).toBe('Giá đỡ như ảnh, rộng 80 mm');
+    const dir = path.join(jobsDir, job.id);
+    expect(await fs.readFile(path.join(dir, 'attachments', '1.png'))).toEqual(png);
+    expect(await fs.readFile(path.join(dir, 'attachments', '2.jpg'))).toEqual(jpeg);
+    const brief = await fs.readFile(path.join(dir, 'request.md'), 'utf8');
+    expect(brief).toMatch(/^# Yêu cầu\n\nGiá đỡ như ảnh, rộng 80 mm\n\n# Ảnh mẫu\n\n/);
+    expect(brief).toContain('attachments/1.png, attachments/2.jpg');
+    expect(brief).toContain('Mở từng ảnh bằng Read');
+    expect(brief).toContain('hình dạng');
+    expect(brief).toContain('tỉ lệ');
+
+    // Pictures only: the words are optional
+    const only = (await create({ images: [png.toString('base64')] })).json().job;
+    expect(only.prompt).toBe('Mô hình theo ảnh gửi kèm');
+    expect(await fs.readFile(path.join(jobsDir, only.id, 'request.md'), 'utf8')).toMatch(/^# Yêu cầu\n\nThiết kế mô hình theo ảnh gửi kèm\.\n\n# Ảnh mẫu/);
+    // ...but not too few words, nor no words without pictures, nor a revision of pictures alone
+    expect((await create({ prompt: 'ab', images: [png.toString('base64')] })).statusCode).toBe(400);
+    expect((await create({})).statusCode).toBe(400);
+    expect((await create({ parent_id: job.id, images: [png.toString('base64')] })).statusCode).toBe(400);
+    // Only pictures, at most four
+    expect((await create({ prompt: 'Hộp', images: [Buffer.from('GIF89a').toString('base64')] })).statusCode).toBe(415);
+    expect((await create({ prompt: 'Hộp', images: Array(5).fill(png.toString('base64')) })).statusCode).toBe(400);
+
+    // A retry runs in the same folder: the brief and its pictures are still there for Claude
+    worker.running = [];
+    const status = path.join(dir, 'status.json');
+    const before = JSON.parse(await fs.readFile(status, 'utf8'));
+    await fs.writeFile(status, JSON.stringify({ ...before, state: 'failed', error: 'Claude chạy quá 40 phút nên đã bị dừng', finished_at: new Date().toISOString() }));
+    expect((await app.inject({ method: 'POST', url: `/api/cad/jobs/${job.id}/retry`, payload: {} })).statusCode).toBe(202);
+    expect(worker.generated.at(-1)?.id).toBe(job.id);
+    expect((await fs.readdir(path.join(dir, 'attachments'))).sort()).toEqual(['1.png', '2.jpg']);
+    expect(await fs.readFile(path.join(dir, 'request.md'), 'utf8')).toBe(brief);
+
+    // A revision of it keeps its pictures, which its brief names
+    await worker.finish(job.id);
+    const revision = (await create({ prompt: 'Dày hơn', parent_id: job.id })).json().job;
+    expect((await fs.readdir(path.join(jobsDir, revision.id, 'attachments'))).sort()).toEqual(['1.png', '2.jpg']);
+    expect(await fs.readFile(path.join(jobsDir, revision.id, 'request.md'), 'utf8')).toContain('attachments/1.png, attachments/2.jpg');
+  });
+
   it('builds ready-made code (Antigravity) right away', async () => {
     const res = await app.inject({ method: 'POST', url: '/api/cad/builds', payload: { code: 'result = Box(10, 10, 10)', title: 'Khối thử' } });
     expect(res.statusCode).toBe(201);

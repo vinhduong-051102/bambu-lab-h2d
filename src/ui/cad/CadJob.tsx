@@ -4,7 +4,6 @@ import {
   CheckCircleFilled,
   ClockCircleOutlined,
   CloseCircleFilled,
-  CloseOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
@@ -16,7 +15,7 @@ import {
   StopOutlined,
 } from '@ant-design/icons';
 import { Alert, App, Button, Card, Collapse, Flex, Image, Input, Popconfirm, Progress, Space, Tag, Timeline, Tooltip, Typography } from 'antd';
-import { useEffect, useMemo, useState, type ClipboardEvent, type ReactNode } from 'react';
+import { useState, type ClipboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { deltaLabel } from '../../domain/filaments/colourMixing';
@@ -27,10 +26,9 @@ import type { CadCircuit } from '../../domain/cad/cadJobs';
 import { AssemblyGuideButton } from './AssemblyGuide';
 import { CircuitPanel, type Electronics } from './Circuit';
 import { EngCheckButton } from './EngCheck';
+import { MAX_PASTED_IMAGES, pastedImages, PictureThumbs } from './Pictures';
 import { CadViewerButton, DfamButton, DrawingButton, ExportLinks } from './TextToCad';
 
-/** As many pictures as the gateway takes with one revision */
-const MAX_PASTED_IMAGES = 4;
 
 export interface CadJob {
   id: string;
@@ -323,9 +321,6 @@ export function CadJobCard(props: {
   const [comment, setComment] = useState('');
   const [images, setImages] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
-  // Thumbnails of the pasted pictures, freed when they change
-  const thumbs = useMemo(() => images.map((file) => URL.createObjectURL(file)), [images]);
-  useEffect(() => () => thumbs.forEach((url) => URL.revokeObjectURL(url)), [thumbs]);
 
   const busy = isBusy(job);
   const done = job.state === 'done';
@@ -427,10 +422,7 @@ export function CadJobCard(props: {
 
   /** Pictures pasted into the comment (a screenshot, a copied image) join the ones to send; text pastes as usual */
   const paste = (e: ClipboardEvent<HTMLInputElement>) => {
-    const pasted = [...e.clipboardData.items]
-      .filter((item) => item.kind === 'file' && /^image\/(png|jpeg|webp)$/.test(item.type))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
+    const pasted = pastedImages(e.clipboardData);
     if (!pasted.length) return;
     e.preventDefault();
     setImages((current) => [...current, ...pasted].slice(0, MAX_PASTED_IMAGES));
@@ -710,26 +702,7 @@ export function CadJobCard(props: {
                   {figure ? 'Gửi Claude review' : 'Gửi Claude sửa'}
                 </Button>
               </Space.Compact>
-              {images.length > 0 && (
-                <Flex gap={6} wrap>
-                  {thumbs.map((url, i) => (
-                    <div key={url} style={{ position: 'relative' }}>
-                      <Image src={url} width={64} height={64} style={{ objectFit: 'cover', borderRadius: 4 }} alt={`Ảnh dán ${i + 1}`} />
-                      <Button
-                        size="small"
-                        type="text"
-                        icon={<CloseOutlined />}
-                        title="Bỏ ảnh này"
-                        style={{ position: 'absolute', top: 0, right: 0, background: 'rgba(255,255,255,0.8)' }}
-                        onClick={() => setImages((current) => current.filter((_, j) => j !== i))}
-                      />
-                    </div>
-                  ))}
-                  <Typography.Text type="secondary" style={{ alignSelf: 'center' }}>
-                    {images.length}/{MAX_PASTED_IMAGES} ảnh gửi kèm cho Claude
-                  </Typography.Text>
-                </Flex>
-              )}
+              <PictureThumbs images={images} onRemove={(i) => setImages((current) => current.filter((_, j) => j !== i))} note="ảnh gửi kèm cho Claude" />
             </Flex>
           )}
         </Flex>

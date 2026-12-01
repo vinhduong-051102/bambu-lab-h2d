@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { formatDuration, formatSize, groupVersions, jobSteps, versionLabel } from '../src/ui/cad.js';
 import { pastedImage } from '../src/ui/cad/CadCard';
+import { pastedImages } from '../src/ui/cad/Pictures';
 import { CadJobCard } from '../src/ui/cad/CadJob';
 import { CadFamily } from '../src/ui/cad/CadFamily';
 import { CircuitPanel } from '../src/ui/cad/Circuit';
@@ -271,6 +272,15 @@ describe("pasting a picture into a figure's description", () => {
   it('leaves text and other files to paste as usual', () => {
     expect(pastedImage(clipboard(text), at)).toBeNull();
     expect(pastedImage(clipboard(item(new File(['gif'], 'a.gif', { type: 'image/gif' }))), at)).toBeNull();
+  });
+
+  it("takes every picture pasted into a technical model's description", () => {
+    const shot = new File(['png'], 'image.png', { type: 'image/png' });
+    const copied = new File(['webp'], 'gia-do.webp', { type: 'image/webp' });
+    const gif = new File(['gif'], 'a.gif', { type: 'image/gif' });
+    const pasted = pastedImages(clipboard(text, item(shot), item(gif), item(copied)), at);
+    expect(pasted.map((f) => f.name)).toEqual(['anh-dan-090507.png', 'gia-do.webp']);
+    expect(pastedImages(clipboard(text), at)).toEqual([]);
   });
 });
 

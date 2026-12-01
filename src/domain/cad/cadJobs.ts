@@ -647,6 +647,22 @@ function attachmentLine(names: string[]): string {
   return `\n\nẢnh người dùng gửi kèm yêu cầu này (mở bằng Read và xem kỹ trước khi sửa): ${files}`;
 }
 
+/**
+ * The part of a new model's brief about the pictures it is designed from: Claude opens each with Read and takes
+ * the shape and proportions from them (none: nothing)
+ */
+function referenceLine(names: string[]): string {
+  if (!names.length) return '';
+  const files = names.map((name) => `${ATTACHMENTS_DIR}/${name}`).join(', ');
+  return (
+    `\n\n# Ảnh mẫu\n\nNgười dùng gửi ảnh của vật cần làm: ${files}. Mở từng ảnh bằng Read và xem kỹ trước khi viết ` +
+    'model.py. Dựng mô hình dựa vào ảnh: lấy hình dạng, các chi tiết (lỗ, rãnh, gờ, vát, bo góc…) và tỉ lệ giữa các ' +
+    'phần từ ảnh; chữ mô tả ở trên (nếu có) nói thêm hoặc sửa những gì ảnh không cho thấy. Kích thước thật theo mô ' +
+    'tả; mô tả không cho thì ước lượng từ ảnh (vật quen thuộc, chi tiết chuẩn như vít, cổng) và ghi giả định đó ra. ' +
+    'Khi xem lại bản dựng, so các góc nhìn với ảnh mẫu.'
+  );
+}
+
 const MESH_PARAMS = 'mesh-params.json';
 const RETRY_FILE = 'retry.json';
 const STDERR_LINES = 12;
@@ -682,7 +698,7 @@ export const dfamTaskKey = (id: string) => `cad-dfam:${id}`;
  * names the pictures pasted with the prompt
  */
 export function buildRequest(prompt: string, parent?: { request: string | null; prompt: string }, attached: string[] = []): string {
-  if (!parent) return `# Yêu cầu\n\n${prompt.trim()}${attachmentLine(attached)}\n`;
+  if (!parent) return `# Yêu cầu\n\n${prompt.trim() || 'Thiết kế mô hình theo ảnh gửi kèm.'}${referenceLine(attached)}\n`;
   const previous = parent.request?.trim() || `# Yêu cầu\n\n${parent.prompt.trim()}`;
   return `${previous}\n\n# Sửa lại\n\n${prompt.trim()}${attachmentLine(attached)}\n\nmodel.py là mô hình hiện có: sửa nó theo yêu cầu này, giữ nguyên những gì không được nhắc tới.\n`;
 }

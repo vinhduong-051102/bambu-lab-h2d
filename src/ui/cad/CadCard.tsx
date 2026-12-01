@@ -25,6 +25,7 @@ import { PLANS_CHANGED, planOptions } from '../aiLimits';
 import { groupVersions, HINTS, isBusy, isWatched, PLACEHOLDERS } from '../cad';
 import { type CadAction, type CadJob } from './CadJob';
 import { CadFamily } from './CadFamily';
+import { dataUrl, MAX_PASTED_IMAGES, pastedImage, pastedImages, PictureThumbs } from './Pictures';
 
 const BUSY_REFRESH_MS = 3000;
 const IDLE_REFRESH_MS = 30_000;
@@ -77,25 +78,7 @@ async function api<T = any>(method: string, url: string, body?: unknown): Promis
   return data;
 }
 
-/** A pasted picture as a data: URL, as the gateway takes it in JSON */
-const dataUrl = (file: File) =>
-  new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Không đọc được ảnh đã dán.'));
-    reader.readAsDataURL(file);
-  });
-/**
- * The first picture on the clipboard (a screenshot, an image copied from a page), or null for a text paste. A
- * screenshot comes as "image.png": it gets a name the log can tell apart.
- */
-export function pastedImage(data: Pick<DataTransfer, 'items'>, now = new Date()): File | null {
-  const file = [...data.items].find((item) => item.kind === 'file' && /^image\/(png|jpeg|webp)$/.test(item.type))?.getAsFile();
-  if (!file) return null;
-  if (file.name && file.name !== 'image.png') return file;
-  const stamp = now.toTimeString().slice(0, 8).replace(/:/g, '');
-  return new File([file], `anh-dan-${stamp}.${file.type.split('/')[1].replace('jpeg', 'jpg')}`, { type: file.type });
-}
+export { pastedImage };
 
 /** A figure's sides besides its front, as the gateway names its uploads (image_<side>) */
 const SIDES = ['left', 'back', 'right'] as const;
@@ -183,6 +166,8 @@ export function CadCard({ onBusyChange }: { onBusyChange?: (busy: boolean) => vo
   const [plans, setPlans] = useState<{ plan: string; label: string; configured: boolean }[]>([]);
   const [prompt, setPrompt] = useState('');
   const [image, setImage] = useState<File | null>(null);
+  // The pictures a technical model is designed from, chosen or pasted into its description
+  const [pictures, setPictures] = useState<File[]>([]);
   // "Dựng nhiều góc": the figure's other sides, uploaded or else drawn by MV-Adapter
   const [multiview, setMultiview] = useState(false);
   const [sides, setSides] = useState<Partial<Record<Side, File>>>({});
@@ -320,6 +305,21 @@ export function CadCard({ onBusyChange }: { onBusyChange?: (busy: boolean) => vo
     addLog(`Đã dán ảnh ${file.name} làm ảnh mặt trước.`);
   };
 
+  /** Pictures for a technical model (chosen or pasted) join the ones it is designed from, up to as many as it takes */
+  const addPictures = (files: File[]) => {
+    if (!files.length) return;
+    if (pictures.length + files.length > MAX_PASTED_IMAGES) showToast(`Tối đa ${MAX_PASTED_IMAGES} ảnh cho một mô hình.`, 'warn');
+    setPictures((current) => [...current, ...files].slice(0, MAX_PASTED_IMAGES));
+  };
+
+  /** Pictures pasted into a technical model's description: Claude designs it from them; text pastes as usual */
+  const pastePictures = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = pastedImages(e.clipboardData);
+    if (!files.length) return;
+    e.preventDefault();
+    addPictures(files);
+  };
+
   /** A figure from the form: the picture if one is chosen, the description, the height, the plinth and the colours */
   const createFigure = async (text: string) => {
     const body = new FormData();
@@ -356,13 +356,13 @@ export function CadCard({ onBusyChange }: { onBusyChange?: (busy: boolean) => vo
   const create = async (text: string, parentId?: string, images: string[] = []) => {
     const { job } = await api<{ job: CadJob }>('POST', '/api/cad/jobs', { prompt: text, model, plan, images, ...(parentId && { parent_id: parentId }) });
     added(job);
-    addLog(`Đã gửi Claude ${parentId ? 'sửa' : 'thiết kế'} mô hình: ${text}${images.length ? ` (kèm ${images.length} ảnh)` : ''}`);
+    addLog(`Đã gửi Claude ${parentId ? 'sửa' : 'thiết kế'} mô hình: ${text || 'theo ảnh'}${images.length ? ` (kèm ${images.length} ảnh)` : ''}`);
   };
 
   const submit = async () => {
     const text = prompt.trim();
-    if (figure ? text.length < 3 && !image : text.length < 3) {
-      showToast(figure ? 'Chọn ảnh hoặc mô tả mô hình trước đã.' : 'Mô tả mô hình cần in trước đã.', 'error');
+    if (text.length < 3 && !(figure ? image : pictures.length)) {
+      showToast(figure ? 'Chọn ảnh hoặc mô tả mô hình trước đã.' : 'Mô tả mô hình cần in hoặc thêm ảnh của nó trước đã.', 'error');
       return;
     }
     setCreating(true);
@@ -372,7 +372,9 @@ export function CadCard({ onBusyChange }: { onBusyChange?: (busy: boolean) => vo
         setImage(null);
         setSides({});
       } else {
-        await create(text);
+        // With pictures the words are optional: a word or two says nothing, Claude goes by the pictures
+        await create(text.length < 3 ? '' : text, undefined, await Promise.all(pictures.map(dataUrl)));
+        setPictures([]);
       }
       setPrompt('');
     } catch (err) {
@@ -527,8 +529,31 @@ export function CadCard({ onBusyChange }: { onBusyChange?: (busy: boolean) => vo
           placeholder={PLACEHOLDERS[kind]}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
-          onPaste={figure ? pasteImage : undefined}
+          onPaste={figure ? pasteImage : pastePictures}
         />
+        {/* The pictures a technical model is designed from: Claude takes its shape and proportions from them */}
+        {!figure && (
+          <Flex wrap gap={12} align="center">
+            <Upload
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              showUploadList={false}
+              beforeUpload={(file, list) => {
+                // Every file picked at once comes through here: take them together, once
+                if (file === list[0]) addPictures(list);
+                return false;
+              }}
+            >
+              <Button icon={<PictureOutlined />} disabled={pictures.length >= MAX_PASTED_IMAGES}>
+                Thêm ảnh
+              </Button>
+            </Upload>
+            {!pictures.length && (
+              <Typography.Text type="secondary">Không bắt buộc: ảnh của vật cần làm (chọn hoặc dán vào ô mô tả), Claude dựng theo hình dạng và tỉ lệ trong ảnh</Typography.Text>
+            )}
+          </Flex>
+        )}
+        {!figure && <PictureThumbs images={pictures} onRemove={(i) => setPictures((current) => current.filter((_, j) => j !== i))} note="ảnh mẫu: Claude dựng theo hình dạng và tỉ lệ trong ảnh" />}
         {/* The picture the figure is made from, on its own line */}
         {figure && (
           <Flex wrap gap={12} align="center">

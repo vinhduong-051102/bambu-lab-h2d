@@ -347,6 +347,8 @@ def step_of(tool_name, tool_input):
         return "reading", "Tải linh kiện từ step.parts"
     if tool_name == "Skill":
         return "reading", f"Đọc skill {tool_input.get('skill') or tool_input.get('name') or ''}".strip()
+    if tool_name == "Read" and "attachments/" in target.replace("\\", "/"):
+        return "reading", f"Xem ảnh mẫu {name}"
     if tool_name == "Read" and target.endswith(".png"):
         return "reviewing", f"Xem {name} (4 góc nhìn)"
     if tool_name == "Read" and name in ("guide.md", "request.md", "model.py"):
